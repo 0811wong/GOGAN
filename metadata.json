@@ -1,0 +1,6 @@
+{
+  "name": "GOGAN 的電路設計 — Circuit Design Lab & SPICE API",
+  "description": "GOGAN 的個人電子電路知識庫與互動實驗室，內建完整 SPICE 電路模擬引擎與 RESTful SPICE API（支援 .OP / .DC / .AC / .TRAN）。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

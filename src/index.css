@@ -1,0 +1,133 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  /* Light Theme: Drafting Paper & Precision Cobalt (matching GOGAN Circuit Design Lab) */
+  --bg-canvas: #f5f4ef;
+  --bg-sidebar: #edeae2;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f8f7f3;
+  --bg-elevated: #ffffff;
+  --bg-input: #f9f8f5;
+  --border-subtle: #e2ddd3;
+  --border-strong: #cbc4b6;
+
+  --ink-primary: #1a1f24;
+  --ink-secondary: #525c66;
+  --ink-muted: #76808a;
+
+  --accent: #0f62fe;
+  --accent-hover: #004fd6;
+  --accent-soft: rgba(15, 98, 254, 0.09);
+  --accent-ink: #ffffff;
+
+  --trace-accent: #0f62fe;
+  --trace-on: #0d8a5c;
+  --trace-on-soft: rgba(13, 138, 92, 0.1);
+  --trace-off: #c2650e;
+  --trace-off-soft: rgba(194, 101, 14, 0.1);
+  --trace-err: #c9372c;
+  --trace-err-soft: rgba(201, 55, 44, 0.09);
+
+  --font-sans: 'Plus Jakarta Sans', 'Noto Sans TC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.dark,
+[data-theme="dark"] {
+  /* Dark Theme: Oscilloscope Bench */
+  --bg-canvas: #101318;
+  --bg-sidebar: #151921;
+  --bg-surface: #1b2029;
+  --bg-subtle: #141820;
+  --bg-elevated: #222834;
+  --bg-input: #12161d;
+  --border-subtle: #2a313e;
+  --border-strong: #3b4456;
+
+  --ink-primary: #e8edf4;
+  --ink-secondary: #a1acb9;
+  --ink-muted: #768291;
+
+  --accent: #4c9aff;
+  --accent-hover: #6cb0ff;
+  --accent-soft: rgba(76, 154, 255, 0.14);
+  --accent-ink: #0b111b;
+
+  --trace-accent: #52a4ff;
+  --trace-on: #36c48c;
+  --trace-on-soft: rgba(54, 196, 140, 0.13);
+  --trace-off: #e89f3c;
+  --trace-off-soft: rgba(232, 159, 60, 0.14);
+  --trace-err: #f46c63;
+  --trace-err-soft: rgba(244, 108, 99, 0.13);
+}
+
+html {
+  font-size: 16px;
+  scroll-behavior: smooth;
+}
+
+body {
+  margin: 0;
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom fraction display for circuit formulas */
+.formula-block {
+  font-family: var(--font-mono);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  padding: 12px 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.92rem;
+  color: var(--ink-primary);
+  overflow-x: auto;
+}
+
+.frac {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  vertical-align: middle;
+  line-height: 1.25;
+  margin: 0 3px;
+}
+
+.frac > span:first-child {
+  border-bottom: 1.5px solid var(--ink-primary);
+  padding: 0 5px 2px;
+}
+
+.frac > span:last-child {
+  padding: 2px 5px 0;
+}
+
+/* Clean custom scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 4px;
+}

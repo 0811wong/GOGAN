@@ -1,0 +1,103 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildChapterNetlist,
+  parseNetlist,
+  parseSpiceNumber,
+  simulateNetlist,
+  SPICE_PRESETS,
+} from './index.ts';
+
+test('parseSpiceNumber handles engineering suffixes and expressions', () => {
+  assert.ok(Math.abs(parseSpiceNumber('10k') - 10_000) < 1e-9);
+  assert.ok(Math.abs(parseSpiceNumber('4.7uF') - 4.7e-6) < 1e-12);
+  assert.ok(Math.abs(parseSpiceNumber('1Meg') - 1e6) < 1e-6);
+  assert.ok(Math.abs(parseSpiceNumber('47mH') - 47e-3) < 1e-9);
+  assert.ok(Math.abs(parseSpiceNumber('100n') - 100e-9) < 1e-15);
+  assert.ok(Math.abs(parseSpiceNumber('{r1 * 2}', { r1: 5000 }) - 10_000) < 1e-9);
+});
+
+test('Ngspice 46 RC low-pass filter .AC matches theoretical fc = 1/(2*pi*R*C) and -31.5dB @ 60Hz', async () => {
+  const res = await simulateNetlist(`* RC LPF Test
+Vin in 0 DC 0 AC 1
+R1 in out 10k
+C1 out 0 10u
+.AC DEC 40 0.1 1k
+.END`);
+
+  assert.equal(res.ok, true);
+  assert.match(res.engine, /Ngspice 46/);
+  assert.ok(res.ac);
+  const out = res.ac.nodes.out;
+  const expectedFc = 1 / (2 * Math.PI * 10_000 * 10e-6); // ~1.5915 Hz
+  assert.ok(out.cutoff3dBHz !== null && out.cutoff3dBHz !== undefined);
+  assert.ok(
+    Math.abs(out.cutoff3dBHz - expectedFc) / expectedFc < 0.02,
+    `Expected fc ≈ ${expectedFc.toFixed(3)}Hz, got ${out.cutoff3dBHz}Hz`,
+  );
+
+  const idx60 = res.ac.frequencies.reduce(
+    (best, f, i) => (Math.abs(f - 60) < Math.abs(res.ac!.frequencies[best] - 60) ? i : best),
+    0,
+  );
+  const db60 = out.db[idx60];
+  assert.ok(Math.abs(db60 - -31.5) < 0.8, `Expected ~-31.5dB near 60Hz, got ${db60}dB`);
+});
+
+test('Ngspice 46 OPA Inverting amplifier verifies virtual short and gain = -R2/R1', async () => {
+  const gen = buildChapterNetlist('opa', { mode: 'inv', r1: 10, r2: 100, vin: 0.25 });
+  const res = await simulateNetlist(gen.netlist);
+  assert.ok(res.op?.converged);
+  assert.ok(Math.abs(res.op.nodeVoltages.vn) < 1e-3, `Expected virtual short vn ≈ 0V, got ${res.op.nodeVoltages.vn}`);
+  assert.ok(Math.abs(res.op.nodeVoltages.out - -2.5) < 1e-2, `Expected Vout ≈ -2.5V, got ${res.op.nodeVoltages.out}`);
+});
+
+test('Ngspice 46 Thevenin divider with RL=10k produces exact 4.00V loading effect', async () => {
+  const gen = buildChapterNetlist('thevenin', { vs: 12, r1: 10, r2: 10, rl: 10 });
+  const res = await simulateNetlist(gen.netlist);
+  assert.ok(res.op?.converged);
+  assert.ok(Math.abs(res.op.nodeVoltages.out - 4.0) < 1e-4, `Expected Vout=4.0V, got ${res.op.nodeVoltages.out}`);
+  assert.ok(res.dc);
+  assert.ok(res.dc.sweepValues.length >= 10);
+});
+
+test('Ngspice 46 Buck converter .TRAN produces steady output voltage near D*Vin with positive inductor ripple', async () => {
+  const buckPreset = SPICE_PRESETS.find((p) => p.id === 'buck-converter')!;
+  const res = await simulateNetlist(buckPreset.netlist);
+  assert.ok(res.tran);
+  const voutMetrics = res.tran.metrics['V(vout)'];
+  assert.ok(voutMetrics, 'V(vout) metrics missing');
+  assert.ok(
+    voutMetrics.steadyAvg > 3.5 && voutMetrics.steadyAvg < 6.0,
+    `Expected Buck Vout near ~4.6-5.0V, got ${voutMetrics.steadyAvg}V`,
+  );
+  assert.ok(voutMetrics.steadyPkPk > 0, 'Expected measurable ripple');
+});
+
+test('All built-in SPICE presets parse and simulate cleanly in Ngspice 46', async () => {
+  for (const preset of SPICE_PRESETS) {
+    const res = await simulateNetlist(preset.netlist);
+    assert.equal(res.ok, true, `Preset ${preset.id} failed`);
+    assert.match(res.engine, /Ngspice 46/);
+    assert.ok(res.nodes.length > 0, `Preset ${preset.id} has no nodes`);
+    assert.ok(res.analysesRun.length > 0, `Preset ${preset.id} ran no analyses`);
+  }
+});
+
+test('All 7 chapter netlist generators simulate cleanly in Ngspice 46', async () => {
+  const chapters = ['rc', 'opa', 'thevenin', 'mosfet', 'buck', 'ldo', 'buck-design'];
+  for (const ch of chapters) {
+    const gen = buildChapterNetlist(ch, {});
+    const res = await simulateNetlist(gen.netlist);
+    assert.equal(res.ok, true, `Chapter ${ch} failed`);
+    assert.ok(res.analysesRun.length > 0, `Chapter ${ch} ran no analyses`);
+  }
+});
+
+test('Parser rejects missing ground and invalid netlists cleanly', () => {
+  const noGnd = parseNetlist(`* Floating\nR1 a b 10k\n.OP\n.END`);
+  assert.ok(noGnd.errors.length > 0);
+
+  const empty = parseNetlist('   ');
+  assert.ok(empty.errors.length > 0);
+});
