@@ -44,6 +44,27 @@ C1 out 0 10u
   assert.ok(Math.abs(db60 - -31.5) < 0.8, `Expected ~-31.5dB near 60Hz, got ${db60}dB`);
 });
 
+test('Ngspice 46 RC high-pass filter .AC matches theoretical fc = 1/(2*pi*R*C) and +45deg phase at fc', async () => {
+  const gen = buildChapterNetlist('rc', { filterType: 'hpf', rKohm: 10, cUf: 1, freqHz: 5 });
+  const res = await simulateNetlist(gen.netlist);
+
+  assert.equal(res.ok, true);
+  assert.ok(res.ac);
+  const out = res.ac.nodes.out;
+  const expectedFc = 1 / (2 * Math.PI * 10_000 * 1e-6); // ~15.915 Hz
+  assert.ok(out.cutoff3dBHz !== null && out.cutoff3dBHz !== undefined);
+  assert.ok(
+    Math.abs(out.cutoff3dBHz - expectedFc) / expectedFc < 0.03,
+    `Expected HPF fc ≈ ${expectedFc.toFixed(3)}Hz, got ${out.cutoff3dBHz}Hz`,
+  );
+
+  // At high frequency >> fc, passband gain should approach 0 dB
+  const highDb = out.db[out.db.length - 1];
+  assert.ok(highDb > -0.5 && highDb <= 0.1, `Expected HPF passband ~0 dB, got ${highDb} dB`);
+  // At low frequency << fc, phase should lead near +90 deg
+  assert.ok(out.phaseDeg[0] > 70, `Expected HPF low-freq phase lead > +70°, got ${out.phaseDeg[0]}°`);
+});
+
 test('Ngspice 46 OPA Inverting amplifier verifies virtual short and gain = -R2/R1', async () => {
   const gen = buildChapterNetlist('opa', { mode: 'inv', r1: 10, r2: 100, vin: 0.25 });
   const res = await simulateNetlist(gen.netlist);

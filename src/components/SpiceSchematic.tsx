@@ -15,6 +15,7 @@ interface SpiceSchematicProps {
 
 type TopologyKind =
   | 'rc-lpf'
+  | 'rc-hpf'
   | 'opa-inv'
   | 'opa-noninv'
   | 'opa-buf'
@@ -48,6 +49,10 @@ function detectTopology(parsed: ParsedNetlist): TopologyKind {
     return 'rlc-bandpass';
   }
   if (has('R1') && has('C1') && !has('L1') && !has('D1') && !has('EOP') && nodes.has('out')) {
+    const c1 = byName.get('C1');
+    if (c1 && c1.nodes[0] !== '0' && c1.nodes[1] !== '0') {
+      return 'rc-hpf';
+    }
     return 'rc-lpf';
   }
   return 'generic';
@@ -395,6 +400,25 @@ export const SpiceSchematic: React.FC<SpiceSchematicProps> = ({
             <HResistor x={190} y={56} w={130} label="R1" value={v('R1', 'Ω', '10kΩ')} />
             <line x1={320} y1={56} x2={440} y2={56} stroke="var(--ink-primary)" strokeWidth="2" />
             <VCapacitor x={380} y={56} h={74} label="C1" value={v('C1', 'F', '10µF')} />
+            <GroundSymbol x={380} y={130} />
+            <NodeProbe x={165} y={56} node="in" labelOffset={{ dx: 0, dy: -22 }} sim={sim} selectedChannels={selectedChannels} onToggleChannel={onToggleChannel} />
+            <NodeProbe x={380} y={56} node="out" labelOffset={{ dx: 42, dy: -22 }} sim={sim} selectedChannels={selectedChannels} onToggleChannel={onToggleChannel} />
+          </svg>
+        );
+      }
+
+      case 'rc-hpf': {
+        const vinEl = parsed.elements.find((e) => e.name.toUpperCase() === 'VIN');
+        const vinLabel = vinEl?.waveform ? `${vinEl.waveform.type} / AC` : v('Vin', 'V', 'AC 1V');
+        return (
+          <svg viewBox="0 0 560 170" className="w-full h-auto block" role="img" aria-label="RC 高通濾波器 SPICE 對照電路圖">
+            {/* Vin -> in -> C1 -> out -> R1 -> GND */}
+            <VSource x={110} y={56} h={74} label="Vin" value={vinLabel} />
+            <GroundSymbol x={110} y={130} />
+            <line x1={110} y1={56} x2={190} y2={56} stroke="var(--ink-primary)" strokeWidth="2" />
+            <HCapacitor x={190} y={56} w={130} label="C1" value={v('C1', 'F', '10µF')} />
+            <line x1={320} y1={56} x2={440} y2={56} stroke="var(--ink-primary)" strokeWidth="2" />
+            <VResistor x={380} y={56} h={74} label="R1" value={v('R1', 'Ω', '10kΩ')} />
             <GroundSymbol x={380} y={130} />
             <NodeProbe x={165} y={56} node="in" labelOffset={{ dx: 0, dy: -22 }} sim={sim} selectedChannels={selectedChannels} onToggleChannel={onToggleChannel} />
             <NodeProbe x={380} y={56} node="out" labelOffset={{ dx: 42, dy: -22 }} sim={sim} selectedChannels={selectedChannels} onToggleChannel={onToggleChannel} />

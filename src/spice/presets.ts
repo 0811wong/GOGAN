@@ -19,6 +19,23 @@ C1 out 0 10u
 .END`,
   },
   {
+    id: 'rc-hpf',
+    chapterId: 'rc',
+    name: 'CH 01 · RC 高通濾波器（AC 耦合阻隔直流 + 截止頻率 fc）',
+    category: '類比濾波',
+    description: '驗證一階高通 C=10µF, R=10kΩ（fc = 1.59 Hz）的 +20dB/dec 低頻滾降、通帶 +0 dB 與 fc 處 +45° 相移。',
+    analysisSummary: '.OP + .AC (0.1Hz–1kHz) + .TRAN (0–500ms)',
+    defaultProbeNodes: ['out', 'in'],
+    netlist: `* CH 01 - RC High-Pass Filter (C=10uF, R=10k, fc=1.59Hz)
+Vin in 0 DC 0 AC 1 PULSE(0 5 10m 100u 100u 250m 500m)
+C1 in out 10u
+R1 out 0 10k
+.OP
+.AC DEC 25 0.1 1k
+.TRAN 2m 400m
+.END`,
+  },
+  {
     id: 'opa-inverting',
     chapterId: 'opa',
     name: 'CH 02 · OPA 反相放大器（虛短虛斷驗證）',
@@ -193,6 +210,7 @@ export function buildChapterNetlist(
 ): { title: string; netlist: string; probeNodes: string[]; primaryAnalysis: 'OP' | 'DC' | 'AC' | 'TRAN' } {
   switch (chapterId) {
     case 'rc': {
+      const filterType = params.filterType === 'hpf' ? 'hpf' : 'lpf';
       const rKohm = safeNum(params.rKohm, 10, 0.01, 10000);
       const cUf = safeNum(params.cUf, 10, 0.0001, 100000);
       const freqHz = safeNum(params.freqHz, 60, 0.01, 1e7);
@@ -202,6 +220,22 @@ export function buildChapterNetlist(
       const tau = rKohm * 1e3 * cUf * 1e-6;
       const tStop = Math.max(1e-6, Math.min(5, tau * 5));
       const tStep = tStop / 200;
+
+      if (filterType === 'hpf') {
+        return {
+          title: `CH 01 RC HPF (C=${cUf}µF, R=${rKohm}kΩ, fc=${fc.toFixed(2)}Hz)`,
+          probeNodes: ['out', 'in'],
+          primaryAnalysis: 'AC',
+          netlist: `* CH 01 - RC High-Pass Filter (C=${cUf}uF, R=${rKohm}k, fc=${fc.toFixed(2)}Hz)
+Vin in 0 DC 0 AC 1 PULSE(0 5 0 ${(tStep * 0.2).toExponential(2)} ${(tStep * 0.2).toExponential(2)} ${(tStop * 0.8).toExponential(2)} ${(tStop * 2).toExponential(2)})
+C1 in out ${cUf}u
+R1 out 0 ${rKohm}k
+.OP
+.AC DEC 25 ${fStart.toExponential(2)} ${fStop.toExponential(2)}
+.TRAN ${tStep.toExponential(2)} ${tStop.toExponential(2)}
+.END`,
+        };
+      }
 
       return {
         title: `CH 01 RC LPF (R=${rKohm}kΩ, C=${cUf}µF, fc=${fc.toFixed(2)}Hz)`,
