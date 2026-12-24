@@ -2,13 +2,15 @@ import React, { useState } from 'react';
 import { ChapterSpicePanel } from '../components/ChapterSpicePanel';
 
 interface ChapterProps {
-  onOpenInLab: (netlist: string, title: string) => void;
+  onOpenInLab: (netlist: string, title: string, preferredChannels?: string[]) => void;
 }
 
-type BmsMode = 'normal' | 'ovp' | 'uvp';
+type BmsMode = 'normal' | 'ovp' | 'uvp' | 'scp';
+type MosfetSimMode = 'bms' | 'switch';
 
 export const ChapterMosfet: React.FC<ChapterProps> = ({ onOpenInLab }) => {
   const [bmsMode, setBmsMode] = useState<BmsMode>('normal');
+  const [simMode, setSimMode] = useState<MosfetSimMode>('bms');
   const [iload, setIload] = useState(30);
   const [rdsMohm, setRdsMohm] = useState(5);
   const [nPar, setNPar] = useState(2);
@@ -35,18 +37,22 @@ export const ChapterMosfet: React.FC<ChapterProps> = ({ onOpenInLab }) => {
             <h2 className="text-[1.02rem] font-bold text-[var(--ink-primary)]">
               BMS 背對背 MOSFET 雙向保護模擬
             </h2>
-            <div className="flex gap-1.5">
+            <div className="flex flex-wrap gap-1.5">
               {(
                 [
                   { id: 'normal', label: '正常充放' },
                   { id: 'ovp', label: 'OVP 禁充' },
                   { id: 'uvp', label: 'UVP 禁放' },
+                  { id: 'scp', label: 'SCP 全關' },
                 ] as Array<{ id: BmsMode; label: string }>
               ).map((m) => (
                 <button
                   key={m.id}
                   type="button"
-                  onClick={() => setBmsMode(m.id)}
+                  onClick={() => {
+                    setBmsMode(m.id);
+                    setSimMode('bms');
+                  }}
                   className={`rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors ${
                     bmsMode === m.id
                       ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-ink)]'
@@ -110,9 +116,34 @@ export const ChapterMosfet: React.FC<ChapterProps> = ({ onOpenInLab }) => {
                 ? '雙顆導通：充電與放電皆走低阻溝道 RDS(on)，無體二極體壓降。'
                 : bmsMode === 'ovp'
                   ? 'OVP 保護：CHG 關斷阻擋充電電流，但放電可經 CHG 體二極體單向釋放。'
-                  : 'UVP 保護：DSG 關斷阻擋放電電流，但充電器仍可經 DSG 體二極體回充喚醒。'}
+                  : bmsMode === 'uvp'
+                    ? 'UVP 保護：DSG 關斷阻擋放電電流，但充電器仍可經 DSG 體二極體回充喚醒。'
+                    : 'SCP 全關斷：CHG 與 DSG 同時關斷，雙向體二極體互相對抗，充電與放電電流皆完全阻斷。'}
             </text>
           </svg>
+
+          <div className="grid grid-cols-2 gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-2.5 font-mono-num text-xs">
+            <div>
+              <span className="text-[var(--ink-muted)]">放電方向 (+I, 0–2ms)：</span>
+              <strong className={dsgOn ? 'text-[var(--trace-on)]' : 'text-[var(--trace-err)]'}>
+                {bmsMode === 'normal'
+                  ? `導通（雙向低阻 ${(rEqOhm * 2 * 1000).toFixed(2)} mΩ）`
+                  : bmsMode === 'ovp'
+                    ? '可放電（經 CHG 體二極體）'
+                    : '阻斷（DSG OFF）'}
+              </strong>
+            </div>
+            <div>
+              <span className="text-[var(--ink-muted)]">充電方向 (-I, 2–4ms)：</span>
+              <strong className={chgOn ? 'text-[var(--trace-accent)]' : 'text-[var(--trace-err)]'}>
+                {bmsMode === 'normal'
+                  ? `導通（雙向低阻 ${(rEqOhm * 2 * 1000).toFixed(2)} mΩ）`
+                  : bmsMode === 'uvp'
+                    ? '可回充（經 DSG 體二極體）'
+                    : '阻斷（CHG OFF）'}
+              </strong>
+            </div>
+          </div>
         </div>
 
         {/* Conduction & Switching Loss Calculator */}
@@ -164,11 +195,42 @@ export const ChapterMosfet: React.FC<ChapterProps> = ({ onOpenInLab }) => {
         </div>
       </div>
 
-      <ChapterSpicePanel
-        chapterId="mosfet"
-        params={{ vin: vds, iload, rdsMohm: rdsMohm / safeN }}
-        onOpenInLab={onOpenInLab}
-      />
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1">
+            {(
+              [
+                { id: 'bms', label: 'BMS 背對背 MOSFET 雙向保護模擬' },
+                { id: 'switch', label: '單顆 N-MOSFET 導通損耗掃描' },
+              ] as Array<{ id: MosfetSimMode; label: string }>
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setSimMode(opt.id)}
+                className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  simMode === opt.id
+                    ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                    : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          {simMode === 'bms' && (
+            <span className="font-mono-num text-xs text-[var(--ink-muted)]">
+              +I(VSENSE) = 放電方向（0–2ms） · -I(VSENSE) = 充電方向（2–4ms）
+            </span>
+          )}
+        </div>
+
+        <ChapterSpicePanel
+          chapterId="mosfet"
+          params={{ simMode, bmsMode, vin: vds, iload, rdsMohm: rdsMohm / safeN }}
+          onOpenInLab={onOpenInLab}
+        />
+      </div>
     </div>
   );
 };

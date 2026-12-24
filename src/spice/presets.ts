@@ -92,6 +92,32 @@ M1 drain gate 0 0 NMOS_PWR
 .END`,
   },
   {
+    id: 'mosfet-bms-b2b',
+    chapterId: 'mosfet',
+    name: 'CH 04 · BMS 背對背 MOSFET 雙向保護模擬（OVP 禁充）',
+    category: '功率半導體',
+    description: '背對背共汲極 CHG / DSG Power MOSFET 雙向充放電保護驗證：OVP 禁充時充電電流（負半週）被完全阻斷，放電電流（正半週）仍可經 CHG 體二極體單向通過（含約 0.8V 壓降）。',
+    analysisSummary: '.OP + .DC (-48V..+48V) + .TRAN (放電/充電雙向脈衝)',
+    defaultProbeNodes: ['pack', 'I(VSENSE)'],
+    netlist: `* CH 04 - BMS Back-to-Back MOSFET Protection (OVP: CHG=OFF, DSG=ON, Req=2.5mOhm)
+Vbus src 0 DC 48 PULSE(48 -48 2m 10u 10u 2m 4m)
+Rsys src pack_in 1.600
+Vsense pack_in pack DC 0
+Vchg g_chg 0 DC 0
+Vdsg g_dsg 0 DC 10
+Schg pack mid g_chg 0 SW_BMS
+Dchg pack mid D_BODY
+Sdsg mid 0 g_dsg 0 SW_BMS
+Ddsg 0 mid D_BODY
+Rmid mid 0 10Meg
+.MODEL SW_BMS SW(VT=5 VH=0.5 RON=0.0025 ROFF=10Meg)
+.MODEL D_BODY D(IS=1e-9 N=1.15 RS=0.01)
+.OP
+.DC Vbus -48 48 2
+.TRAN 40u 8m
+.END`,
+  },
+  {
     id: 'buck-converter',
     chapterId: 'buck',
     name: 'CH 05 · Buck 降壓轉換器 PWM 暫態漣波模擬',
@@ -351,17 +377,20 @@ RL out 0 ${rl}k
     }
 
     case 'mosfet': {
+      const simMode = params.simMode === 'switch' ? 'switch' : 'bms';
       const vin = safeNum(params.vin, 48, 1, 200);
-      const iload = safeNum(params.iload, 10, 0.1, 200);
-      const rdsMohm = safeNum(params.rdsMohm, 20, 1, 2000);
-      const rLoad = Math.max(0.1, vin / iload);
-      // Level-1 MOSFET triode Rds(on) ≈ 1 / (KP * (Vgs - Vto)) => KP = 1 / (Rds * 8) at Vgs=10V, Vto=2V
-      const kp = 1 / (Math.max(0.001, rdsMohm / 1000) * 8);
-      return {
-        title: `CH 04 MOSFET 導通損耗驗證 (RDS=${rdsMohm}mΩ, I=${iload}A)`,
-        probeNodes: ['drain', 'gate'],
-        primaryAnalysis: 'DC',
-        netlist: `* CH 04 - Power N-MOSFET Conduction Loss (RDS(on)=${rdsMohm}mOhm)
+      const iload = safeNum(params.iload, 30, 0.1, 200);
+      const rdsMohm = safeNum(params.rdsMohm, 2.5, 0.5, 2000);
+
+      if (simMode === 'switch') {
+        const rLoad = Math.max(0.1, vin / iload);
+        // Level-1 MOSFET triode Rds(on) ≈ 1 / (KP * (Vgs - Vto)) => KP = 1 / (Rds * 8) at Vgs=10V, Vto=2V
+        const kp = 1 / (Math.max(0.001, rdsMohm / 1000) * 8);
+        return {
+          title: `CH 04 MOSFET 導通損耗驗證 (RDS=${rdsMohm.toFixed(2)}mΩ, I=${iload}A)`,
+          probeNodes: ['drain', 'gate'],
+          primaryAnalysis: 'DC',
+          netlist: `* CH 04 - Power N-MOSFET Conduction Loss (RDS(on)=${rdsMohm.toFixed(2)}mOhm)
 Vdd vdd 0 DC ${vin}
 Vgs gate 0 DC 10
 Rload vdd drain ${rLoad.toFixed(3)}
@@ -369,6 +398,49 @@ M1 drain gate 0 0 NMOS_PWR W=1 L=1
 .MODEL NMOS_PWR NMOS(LEVEL=1 VTO=2.0 KP=${kp.toFixed(3)} LAMBDA=0.01)
 .OP
 .DC Vgs 0 12 0.25
+.END`,
+        };
+      }
+
+      const rawBmsMode = typeof params.bmsMode === 'string' ? params.bmsMode : 'normal';
+      const bmsMode =
+        rawBmsMode === 'ovp' || rawBmsMode === 'uvp' || rawBmsMode === 'scp'
+          ? rawBmsMode
+          : 'normal';
+      const chgOn = bmsMode === 'normal' || bmsMode === 'uvp';
+      const dsgOn = bmsMode === 'normal' || bmsMode === 'ovp';
+      const vChg = chgOn ? 10 : 0;
+      const vDsg = dsgOn ? 10 : 0;
+      const rEqOhm = Math.max(0.0005, rdsMohm / 1000);
+      const rSys = Math.max(0.1, vin / iload);
+      const dcStep = Math.max(0.5, Number((vin / 24).toFixed(2)));
+      const modeLabel = {
+        normal: '正常充放',
+        ovp: 'OVP 禁充',
+        uvp: 'UVP 禁放',
+        scp: 'SCP 全關',
+      }[bmsMode];
+
+      return {
+        title: `CH 04 BMS 背對背 MOSFET 雙向保護（${modeLabel} · Req=${rdsMohm.toFixed(2)}mΩ）`,
+        probeNodes: ['pack', 'I(VSENSE)'],
+        primaryAnalysis: 'TRAN',
+        netlist: `* CH 04 - BMS Back-to-Back MOSFET (${modeLabel}, CHG=${chgOn ? 'ON' : 'OFF'}, DSG=${dsgOn ? 'ON' : 'OFF'}, Req=${rdsMohm.toFixed(2)}mOhm)
+Vbus src 0 DC ${vin} PULSE(${vin} ${-vin} 2m 10u 10u 2m 4m)
+Rsys src pack_in ${rSys.toFixed(3)}
+Vsense pack_in pack DC 0
+Vchg g_chg 0 DC ${vChg}
+Vdsg g_dsg 0 DC ${vDsg}
+Schg pack mid g_chg 0 SW_BMS
+Dchg pack mid D_BODY
+Sdsg mid 0 g_dsg 0 SW_BMS
+Ddsg 0 mid D_BODY
+Rmid mid 0 10Meg
+.MODEL SW_BMS SW(VT=5 VH=0.5 RON=${rEqOhm.toFixed(4)} ROFF=10Meg)
+.MODEL D_BODY D(IS=1e-9 N=1.15 RS=0.01)
+.OP
+.DC Vbus ${(-vin).toFixed(2)} ${vin.toFixed(2)} ${dcStep}
+.TRAN 40u 8m
 .END`,
       };
     }

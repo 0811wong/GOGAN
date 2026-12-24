@@ -203,3 +203,33 @@ M1 drain gate GND NMOS_PWR
   assert.ok(res.op?.converged);
   assert.ok(res.op.nodeVoltages.drain > 0 && res.op.nodeVoltages.drain < 2.0);
 });
+
+test('Ngspice 46 CH 04 BMS back-to-back MOSFET verifies bidirectional conduction and OVP/UVP/SCP blocking', async () => {
+  const runMode = async (bmsMode: 'normal' | 'ovp' | 'uvp' | 'scp') => {
+    const gen = buildChapterNetlist('mosfet', {
+      simMode: 'bms',
+      bmsMode,
+      vin: 48,
+      iload: 30,
+      rdsMohm: 2.5,
+    });
+    const res = await simulateNetlist(gen.netlist);
+    assert.equal(res.ok, true, `BMS mode ${bmsMode} failed`);
+    assert.ok(res.tran, `BMS mode ${bmsMode} missing .TRAN`);
+    const metrics = res.tran.metrics['I(VSENSE)'];
+    assert.ok(metrics, `BMS mode ${bmsMode} missing I(VSENSE) metrics`);
+    return metrics;
+  };
+
+  const normal = await runMode('normal');
+  assert.ok(normal.max > 25 && normal.min < -25, `normal should conduct both ways: max=${normal.max}, min=${normal.min}`);
+
+  const ovp = await runMode('ovp');
+  assert.ok(ovp.max > 25 && Math.abs(ovp.min) < 0.1, `ovp should pass discharge & block charge: max=${ovp.max}, min=${ovp.min}`);
+
+  const uvp = await runMode('uvp');
+  assert.ok(Math.abs(uvp.max) < 0.1 && uvp.min < -25, `uvp should block discharge & pass charge: max=${uvp.max}, min=${uvp.min}`);
+
+  const scp = await runMode('scp');
+  assert.ok(Math.abs(scp.max) < 0.1 && Math.abs(scp.min) < 0.1, `scp should block both ways: max=${scp.max}, min=${scp.min}`);
+});

@@ -67,13 +67,27 @@ function selectDefaultChannels(
     if (validExplicit.length > 0) return validExplicit;
   }
 
-  const validPreferred = (preferredNodes || [])
-    .map((n) => findNode(n))
-    .filter((n): n is string => Boolean(n));
+  const validPreferred: string[] = [];
+  for (const raw of preferredNodes || []) {
+    if (raw.startsWith('I(') && raw.endsWith(')')) {
+      const hasCurrent =
+        Boolean(result.tran?.branchCurrents[raw]) ||
+        Boolean(result.dc?.branchCurrents[raw]);
+      if (hasCurrent && !validPreferred.includes(raw)) {
+        validPreferred.push(raw);
+      }
+      continue;
+    }
+    const nodeName = raw.startsWith('V(') && raw.endsWith(')') ? raw.slice(2, -1) : raw;
+    const matched = findNode(nodeName);
+    if (matched && !validPreferred.includes(`V(${matched})`)) {
+      validPreferred.push(`V(${matched})`);
+    }
+  }
 
   if (validPreferred.length > 0) {
-    const nextCh = validPreferred.slice(0, 2).map((n) => `V(${n})`);
-    if (result.tran?.branchCurrents['I(L1)'] && nextCh.length < 2) {
+    const nextCh = validPreferred.slice(0, 2);
+    if (result.tran?.branchCurrents['I(L1)'] && nextCh.length < 2 && !nextCh.includes('I(L1)')) {
       nextCh.push('I(L1)');
     }
     return nextCh;

@@ -12,6 +12,10 @@ interface ChapterSpicePanelProps {
   onOpenInLab: (netlist: string, title: string, preferredChannels?: string[]) => void;
 }
 
+function toChannelName(token: string): string {
+  return token.startsWith('V(') || token.startsWith('I(') ? token : `V(${token})`;
+}
+
 export const ChapterSpicePanel: React.FC<ChapterSpicePanelProps> = ({
   chapterId,
   params,
@@ -32,6 +36,7 @@ export const ChapterSpicePanel: React.FC<ChapterSpicePanelProps> = ({
   const paramsKey = JSON.stringify(params);
   const reqIdRef = useRef(0);
   const prevChapterRef = useRef(chapterId);
+  const prevPrimaryRef = useRef<string>('');
 
   const runSimulation = useCallback(
     async (preserveActiveTab: boolean) => {
@@ -48,13 +53,30 @@ export const ChapterSpicePanel: React.FC<ChapterSpicePanelProps> = ({
         setProbeNodes(data.probeNodes || ['out']);
         setPrimaryAnalysis(data.primaryAnalysis || 'OP');
         if (data.simulation) {
-          setSim(data.simulation);
-          if (!preserveActiveTab) {
-            if (data.primaryAnalysis === 'AC' && data.simulation.ac) setActiveChart('AC');
-            else if (data.primaryAnalysis === 'TRAN' && data.simulation.tran) setActiveChart('TRAN');
-            else if (data.primaryAnalysis === 'DC' && data.simulation.dc) setActiveChart('DC');
-            else setActiveChart('OP');
-          }
+          const result = data.simulation;
+          const primaryChanged = prevPrimaryRef.current !== '' && prevPrimaryRef.current !== data.primaryAnalysis;
+          prevPrimaryRef.current = data.primaryAnalysis || 'OP';
+          setSim(result);
+          const pickInitialTab = (): 'AC' | 'TRAN' | 'DC' | 'OP' => {
+            if (data.primaryAnalysis === 'AC' && result.ac) return 'AC';
+            if (data.primaryAnalysis === 'TRAN' && result.tran) return 'TRAN';
+            if (data.primaryAnalysis === 'DC' && result.dc) return 'DC';
+            if (result.ac) return 'AC';
+            if (result.tran) return 'TRAN';
+            if (result.dc) return 'DC';
+            return 'OP';
+          };
+          setActiveChart((prev) => {
+            if (preserveActiveTab && !primaryChanged) {
+              const hasPrev =
+                (prev === 'AC' && Boolean(result.ac)) ||
+                (prev === 'TRAN' && Boolean(result.tran)) ||
+                (prev === 'DC' && Boolean(result.dc)) ||
+                (prev === 'OP' && Boolean(result.op));
+              if (hasPrev) return prev;
+            }
+            return pickInitialTab();
+          });
         }
       } catch (err) {
         if (reqId !== reqIdRef.current) return;
@@ -92,10 +114,15 @@ export const ChapterSpicePanel: React.FC<ChapterSpicePanelProps> = ({
   if (sim?.dc) availableViews.push({ id: 'DC', label: 'DC 掃描' });
   if (sim?.op) availableViews.push({ id: 'OP', label: 'OP 直流工作點' });
 
+  const primaryNode =
+    probeNodes.find((n) => !n.startsWith('I('))?.replace(/^V\((.*)\)$/, '$1') ||
+    sim?.nodes[0] ||
+    'out';
+  const defaultChannels = probeNodes.slice(0, 2).map(toChannelName);
   const preferredChannels =
     sim?.tran && sim.tran.branchCurrents['I(L1)']
-      ? [`V(${probeNodes[0] || sim.nodes[0]})`, 'I(L1)']
-      : probeNodes.slice(0, 2).map((n) => `V(${n})`);
+      ? [toChannelName(primaryNode), 'I(L1)']
+      : defaultChannels;
 
   return (
     <section
@@ -150,9 +177,7 @@ export const ChapterSpicePanel: React.FC<ChapterSpicePanelProps> = ({
               onOpenInLab(
                 netlist,
                 title,
-                activeChart === 'TRAN'
-                  ? preferredChannels
-                  : probeNodes.slice(0, 2).map((n) => `V(${n})`),
+                activeChart === 'TRAN' ? preferredChannels : defaultChannels,
               )
             }
             disabled={!netlist}
@@ -184,7 +209,7 @@ export const ChapterSpicePanel: React.FC<ChapterSpicePanelProps> = ({
           <SpiceSchematic
             netlist={netlist}
             sim={sim}
-            selectedChannels={activeChart === 'TRAN' ? preferredChannels : probeNodes.slice(0, 2).map((n) => `V(${n})`)}
+            selectedChannels={activeChart === 'TRAN' ? preferredChannels : defaultChannels}
             compact
           />
         </div>
@@ -216,29 +241,41 @@ export const ChapterSpicePanel: React.FC<ChapterSpicePanelProps> = ({
                 <Activity className="h-3.5 w-3.5 text-[var(--accent)]" />
                 {sim.nodes.length} 節點 · {sim.elements.length} 元件
               </span>
-              {sim.op?.nodeVoltages[probeNodes[0]] !== undefined && (
+              {sim.op?.nodeVoltages[primaryNode] !== undefined && (
                 <span>
-                  DC V({probeNodes[0]}) ={' '}
+                  DC V({primaryNode}) ={' '}
                   <strong className="text-[var(--ink-primary)]">
-                    {formatEng(sim.op.nodeVoltages[probeNodes[0]], 'V')}
+                    {formatEng(sim.op.nodeVoltages[primaryNode], 'V')}
                   </strong>
                 </span>
               )}
-              {sim.ac?.nodes[probeNodes[0]]?.cutoff3dBHz && (
+              {sim.ac?.nodes[primaryNode]?.cutoff3dBHz && (
                 <span>
                   SPICE fc ={' '}
                   <strong className="text-[var(--trace-accent)]">
-                    {formatEng(sim.ac.nodes[probeNodes[0]].cutoff3dBHz!, 'Hz')}
+                    {formatEng(sim.ac.nodes[primaryNode].cutoff3dBHz!, 'Hz')}
                   </strong>
                 </span>
               )}
-              {sim.tran?.metrics[`V(${probeNodes[0]})`] && (
+              {sim.tran?.metrics[`V(${primaryNode})`] && !sim.tran?.metrics['I(VSENSE)'] && (
                 <span>
-                  穩態 V({probeNodes[0]}) ={' '}
+                  穩態 V({primaryNode}) ={' '}
                   <strong className="text-[var(--trace-on)]">
-                    {formatEng(sim.tran.metrics[`V(${probeNodes[0]})`].steadyAvg, 'V')}
+                    {formatEng(sim.tran.metrics[`V(${primaryNode})`].steadyAvg, 'V')}
                   </strong>{' '}
-                  (ΔV {formatEng(sim.tran.metrics[`V(${probeNodes[0]})`].steadyPkPk, 'V')})
+                  (ΔV {formatEng(sim.tran.metrics[`V(${primaryNode})`].steadyPkPk, 'V')})
+                </span>
+              )}
+              {sim.tran?.metrics['I(VSENSE)'] && (
+                <span>
+                  放電峰值{' '}
+                  <strong className="text-[var(--trace-on)]">
+                    {formatEng(sim.tran.metrics['I(VSENSE)'].max, 'A')}
+                  </strong>{' '}
+                  / 充電峰值{' '}
+                  <strong className="text-[var(--trace-accent)]">
+                    {formatEng(sim.tran.metrics['I(VSENSE)'].min, 'A')}
+                  </strong>
                 </span>
               )}
             </div>
@@ -247,7 +284,7 @@ export const ChapterSpicePanel: React.FC<ChapterSpicePanelProps> = ({
           {activeChart === 'AC' && sim.ac && (
             <AcBodeChart
               ac={sim.ac}
-              selectedNodes={[probeNodes[0] || sim.nodes[0]]}
+              selectedNodes={[primaryNode]}
               highlightFreqHz={highlightFreqHz}
             />
           )}
@@ -257,10 +294,7 @@ export const ChapterSpicePanel: React.FC<ChapterSpicePanelProps> = ({
           )}
 
           {activeChart === 'DC' && sim.dc && (
-            <DcChartWrapper
-              dc={sim.dc}
-              selectedChannels={probeNodes.slice(0, 2).map((n) => `V(${n})`)}
-            />
+            <DcChartWrapper dc={sim.dc} selectedChannels={defaultChannels} />
           )}
 
           {activeChart === 'OP' && sim.op && (
