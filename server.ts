@@ -52,14 +52,16 @@ function normalizeAndMigrateModel(raw?: string): string {
 }
 
 const FREE_FALLBACK_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-flash-lite-latest',
+  'gemini-4-hydrogen',
   'gemini-helium',
   'gemini-3.6-flash',
-  'gemini-3.5-flash-lite',
-  'gemini-4-hydrogen',
 ] as const;
+const FIRST_TOKEN_TIMEOUT_MS = 10_000;
 
 function isTransientOverloadError(rawMsg: string): boolean {
-  return /\b503\b|UNAVAILABLE|high demand|overloaded|temporarily unavailable|try again later/i.test(
+  return /\b(502|503|504)\b|UNAVAILABLE|service_unavailable|high demand|overloaded|temporarily unavailable|try again later|timed out|timeout|stalled/i.test(
     rawMsg,
   );
 }
@@ -75,10 +77,6 @@ function getFallbackChain(primaryModel: string): string[] {
     }
   }
   return chain;
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function getGeminiClient(): GoogleGenAI | null {
@@ -202,9 +200,11 @@ async function startServer() {
     res.flushHeaders?.();
 
     let clientClosed = false;
+    let activeAttemptController: AbortController | null = null;
     res.on('close', () => {
       if (!res.writableEnded) {
         clientClosed = true;
+        activeAttemptController?.abort();
       }
     });
 
@@ -223,85 +223,101 @@ async function startServer() {
 
       for (let idx = 0; idx < candidates.length && !emittedText && !clientClosed; idx++) {
         const currentModel = candidates[idx];
-        const maxAttempts = idx === 0 ? 2 : 1;
-
         if (idx > 0) {
           writeEvent({
             type: 'status',
-            message: `${model} 高負載，切換備援模型 ${currentModel} 中...`,
+            message: `${model} 暫時忙碌或逾時，切換備援模型 ${currentModel} 中...`,
           });
         }
 
-        let moveToNextModel = false;
-        for (let attempt = 0; attempt < maxAttempts && !emittedText && !clientClosed; attempt++) {
-          lastErr = null;
-          try {
-            const stream = await ai.interactions.create({
+        const attemptController = new AbortController();
+        activeAttemptController = attemptController;
+        let timedOut = false;
+        const firstTokenTimer = setTimeout(() => {
+          timedOut = true;
+          attemptController.abort();
+        }, FIRST_TOKEN_TIMEOUT_MS);
+
+        lastErr = null;
+        try {
+          const stream = await ai.interactions.create(
+            {
               model: currentModel,
               input,
               system_instruction: CIRCUIT_ASSISTANT_SYSTEM_INSTRUCTION,
               generation_config: { thinking_level: 'low' },
               stream: true,
               store: false,
-            });
+            },
+            {
+              fetch_options: { signal: attemptController.signal },
+            },
+          );
 
-            for await (const event of stream) {
-              if (clientClosed) break;
-              if (
-                event.event_type === 'step.delta' &&
-                event.delta &&
-                event.delta.type === 'text' &&
-                event.delta.text
-              ) {
-                emittedText = true;
-                usedModel = currentModel;
-                writeEvent({ type: 'delta', text: event.delta.text });
-              }
-            }
-            break;
-          } catch (attemptErr: unknown) {
-            if (clientClosed || emittedText) {
-              throw attemptErr;
-            }
-            const attemptMsg =
-              attemptErr instanceof Error ? attemptErr.message : String(attemptErr);
-            const overloaded = isTransientOverloadError(attemptMsg);
-
-            if (idx === 0) {
-              if (!overloaded) {
-                throw attemptErr;
-              }
-              primaryOverloadErr = attemptErr;
-              lastErr = attemptErr;
-              if (attempt === 0) {
-                writeEvent({
-                  type: 'status',
-                  message: `${currentModel} 暫時高負載（503），自動重試中...`,
-                });
-                await sleep(1200);
-                continue;
-              }
-              moveToNextModel = true;
-              break;
-            }
-
+          for await (const event of stream) {
+            if (clientClosed) break;
             if (
-              overloaded ||
-              /not found|404|not supported|deprecated|PERMISSION_DENIED|403|INVALID_ARGUMENT|400/i.test(
-                attemptMsg,
-              )
+              event.event_type === 'step.delta' &&
+              event.delta &&
+              event.delta.type === 'text' &&
+              event.delta.text
             ) {
-              lastErr = primaryOverloadErr ?? attemptErr;
-              moveToNextModel = true;
-              break;
+              if (!emittedText) {
+                clearTimeout(firstTokenTimer);
+              }
+              emittedText = true;
+              usedModel = currentModel;
+              writeEvent({ type: 'delta', text: event.delta.text });
             }
-
+          }
+          break;
+        } catch (attemptErr: unknown) {
+          if (clientClosed) {
             throw attemptErr;
           }
-        }
+          if (timedOut && !emittedText) {
+            const timeoutErr = new Error(
+              `模型「${currentModel}」回應逾時（超過 ${FIRST_TOKEN_TIMEOUT_MS / 1000} 秒未開始輸出）`,
+            );
+            if (idx === 0) {
+              primaryOverloadErr = primaryOverloadErr ?? timeoutErr;
+            }
+            lastErr = primaryOverloadErr ?? timeoutErr;
+            continue;
+          }
+          if (emittedText) {
+            throw attemptErr;
+          }
 
-        if (!moveToNextModel) {
-          break;
+          const attemptMsg =
+            attemptErr instanceof Error ? attemptErr.message : String(attemptErr);
+          const overloaded = isTransientOverloadError(attemptMsg);
+
+          if (idx === 0) {
+            if (!overloaded) {
+              throw attemptErr;
+            }
+            primaryOverloadErr = attemptErr;
+            lastErr = attemptErr;
+            continue;
+          }
+
+          if (
+            overloaded ||
+            /not found|404|not supported|deprecated|PERMISSION_DENIED|403|INVALID_ARGUMENT|400/i.test(
+              attemptMsg,
+            )
+          ) {
+            lastErr = primaryOverloadErr ?? attemptErr;
+            continue;
+          }
+
+          throw attemptErr;
+        } finally {
+          clearTimeout(firstTokenTimer);
+          if (activeAttemptController === attemptController) {
+            activeAttemptController = null;
+          }
         }
       }
 
@@ -339,7 +355,7 @@ async function startServer() {
       } else if (/RESOURCE_EXHAUSTED|429/i.test(rawMsg)) {
         friendly = '目前請求頻率已達上限，請稍候片刻再試，或確認 API 額度設定。';
       } else if (isTransientOverloadError(rawMsg)) {
-        friendly = `模型「${model}」與備援模型目前因 Google 伺服器高負載暫時無法回應（HTTP 503），請稍候片刻再試，或於設定中手動切換其他模型。`;
+        friendly = `模型「${model}」與備援模型目前因伺服器高負載或回應逾時暫時無法回覆（HTTP 503 / Timeout），請稍候再試，或於設定中直接選用 gemini-3.5-flash-lite。`;
       }
       writeEvent({ type: 'error', error: friendly });
       res.end();
