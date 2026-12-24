@@ -66,6 +66,10 @@ function isTransientOverloadError(rawMsg: string): boolean {
   );
 }
 
+function isRateLimitError(rawMsg: string): boolean {
+  return /\b429\b|RESOURCE_EXHAUSTED|rate limit|quota/i.test(rawMsg);
+}
+
 function getFallbackChain(primaryModel: string): string[] {
   const seen = new Set<string>([primaryModel.toLowerCase()]);
   const chain: string[] = [primaryModel];
@@ -218,6 +222,7 @@ async function startServer() {
       const candidates = getFallbackChain(model);
       let emittedText = false;
       let usedModel = model;
+      let fallbackReason: 'rate_limit' | 'overload' = 'overload';
       let primaryOverloadErr: unknown = null;
       let lastErr: unknown = null;
 
@@ -226,7 +231,10 @@ async function startServer() {
         if (idx > 0) {
           writeEvent({
             type: 'status',
-            message: `${model} 暫時忙碌或逾時，切換備援模型 ${currentModel} 中...`,
+            message:
+              fallbackReason === 'rate_limit'
+                ? `${model} 免費額度已達上限（429），切換備援模型 ${currentModel} 中...`
+                : `${model} 暫時忙碌或逾時，切換備援模型 ${currentModel} 中...`,
           });
         }
 
@@ -291,11 +299,15 @@ async function startServer() {
 
           const attemptMsg =
             attemptErr instanceof Error ? attemptErr.message : String(attemptErr);
-          const overloaded = isTransientOverloadError(attemptMsg);
+          const rateLimited = isRateLimitError(attemptMsg);
+          const canFallback = isTransientOverloadError(attemptMsg) || rateLimited;
 
           if (idx === 0) {
-            if (!overloaded) {
+            if (!canFallback) {
               throw attemptErr;
+            }
+            if (rateLimited) {
+              fallbackReason = 'rate_limit';
             }
             primaryOverloadErr = attemptErr;
             lastErr = attemptErr;
@@ -303,7 +315,7 @@ async function startServer() {
           }
 
           if (
-            overloaded ||
+            canFallback ||
             /not found|404|not supported|deprecated|PERMISSION_DENIED|403|INVALID_ARGUMENT|400/i.test(
               attemptMsg,
             )
@@ -334,7 +346,7 @@ async function startServer() {
         writeEvent({ type: 'error', error: '小助手未回傳文字內容，請稍後再試。' });
       } else {
         if (usedModel !== model) {
-          writeEvent({ type: 'fallback', model: usedModel });
+          writeEvent({ type: 'fallback', model: usedModel, reason: fallbackReason });
         }
         writeEvent({ type: 'done' });
       }
@@ -348,12 +360,12 @@ async function startServer() {
       let friendly = '電路小助手暫時無法回應，請稍後再試。';
       if (/API_KEY_INVALID|API key not valid|UNAUTHENTICATED|401/i.test(rawMsg)) {
         friendly = 'API 金鑰驗證失敗，請確認伺服器端 GEMINI_API_KEY 是否正確。';
+      } else if (isRateLimitError(rawMsg)) {
+        friendly = `模型「${model}」與備援模型目前皆達 API 請求頻率或每日額度上限（HTTP 429），請稍候再試，或改設 GEMINI_MODEL=gemini-3.5-flash-lite。`;
       } else if (/no longer available|not found|404|not supported|deprecated/i.test(rawMsg)) {
-        friendly = `模型「${model}」無法使用（${rawMsg}）。建議改設 GEMINI_MODEL=gemini-3.8-flash 或 gemini-helium。`;
+        friendly = `模型「${model}」無法使用（${rawMsg}）。建議改設 GEMINI_MODEL=gemini-3.5-flash-lite 或 gemini-helium。`;
       } else if (/paid|billing|free tier|PERMISSION_DENIED|403/i.test(rawMsg)) {
-        friendly = `此模型（${model}）可能需要付費級 API Key 或無存取權限（${rawMsg}）。建議改設 gemini-3.8-flash 或 gemini-helium。`;
-      } else if (/RESOURCE_EXHAUSTED|429/i.test(rawMsg)) {
-        friendly = '目前請求頻率已達上限，請稍候片刻再試，或確認 API 額度設定。';
+        friendly = `此模型（${model}）可能需要付費級 API Key 或無存取權限（${rawMsg}）。建議改設 gemini-3.5-flash-lite 或 gemini-helium。`;
       } else if (isTransientOverloadError(rawMsg)) {
         friendly = `模型「${model}」與備援模型目前因伺服器高負載或回應逾時暫時無法回覆（HTTP 503 / Timeout），請稍候再試，或於設定中直接選用 gemini-3.5-flash-lite。`;
       }

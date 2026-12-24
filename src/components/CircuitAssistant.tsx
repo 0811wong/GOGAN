@@ -83,6 +83,10 @@ function isTransientOverloadError(rawMsg: string): boolean {
   );
 }
 
+function isRateLimitError(rawMsg: string): boolean {
+  return /\b429\b|RESOURCE_EXHAUSTED|rate limit|quota/i.test(rawMsg);
+}
+
 function getFallbackChain(primaryModel: string): string[] {
   const seen = new Set<string>([primaryModel.toLowerCase()]);
   const chain: string[] = [primaryModel];
@@ -683,13 +687,18 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
 
         let emitted = false;
         let usedModel = targetModel;
+        let fallbackReason: 'rate_limit' | 'overload' = 'overload';
         let primaryOverloadErr: unknown = null;
         let lastErr: unknown = null;
 
         for (let idx = 0; idx < candidates.length && !emitted; idx++) {
           const currentModel = candidates[idx];
           if (idx > 0) {
-            setStatusHint(`${targetModel} 暫時忙碌或逾時，切換備援模型 ${currentModel} 中...`);
+            setStatusHint(
+              fallbackReason === 'rate_limit'
+                ? `${targetModel} 免費額度已達上限（429），切換備援模型 ${currentModel} 中...`
+                : `${targetModel} 暫時忙碌或逾時，切換備援模型 ${currentModel} 中...`,
+            );
           }
 
           const attemptController = new AbortController();
@@ -758,11 +767,15 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
 
             const attemptMsg =
               attemptErr instanceof Error ? attemptErr.message : String(attemptErr);
-            const overloaded = isTransientOverloadError(attemptMsg);
+            const rateLimited = isRateLimitError(attemptMsg);
+            const canFallback = isTransientOverloadError(attemptMsg) || rateLimited;
 
             if (idx === 0) {
-              if (!overloaded) {
+              if (!canFallback) {
                 throw attemptErr;
+              }
+              if (rateLimited) {
+                fallbackReason = 'rate_limit';
               }
               primaryOverloadErr = attemptErr;
               lastErr = attemptErr;
@@ -770,7 +783,7 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
             }
 
             if (
-              overloaded ||
+              canFallback ||
               /not found|404|not supported|deprecated|PERMISSION_DENIED|403|INVALID_ARGUMENT|400/i.test(
                 attemptMsg,
               )
@@ -790,7 +803,11 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
           throw primaryOverloadErr ?? lastErr;
         }
         if (emitted && usedModel !== targetModel) {
-          onNotify(`${targetModel} 暫時忙碌或逾時，本次已自動改由 ${usedModel} 回覆`);
+          onNotify(
+            fallbackReason === 'rate_limit'
+              ? `${targetModel} 今日免費額度已達上限，本次已自動改由 ${usedModel} 回覆`
+              : `${targetModel} 暫時忙碌或逾時，本次已自動改由 ${usedModel} 回覆`,
+          );
         } else if (!emitted) {
           setAssistantError('小助手未回傳文字內容，請確認模型或稍後再試。');
         }
@@ -846,13 +863,18 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
               error?: string;
               message?: string;
               model?: string;
+              reason?: string;
             };
             if (payload.type === 'delta' && payload.text) {
               appendDelta(payload.text);
             } else if (payload.type === 'status' && payload.message) {
               setStatusHint(payload.message);
             } else if (payload.type === 'fallback' && payload.model) {
-              onNotify(`${targetModel} 暫時忙碌或逾時，本次已自動改由 ${payload.model} 回覆`);
+              onNotify(
+                payload.reason === 'rate_limit'
+                  ? `${targetModel} 今日免費額度已達上限，本次已自動改由 ${payload.model} 回覆`
+                  : `${targetModel} 暫時忙碌或逾時，本次已自動改由 ${payload.model} 回覆`,
+              );
             } else if (payload.type === 'error' && payload.error) {
               setAssistantError(payload.error);
             }
@@ -892,21 +914,21 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
           setAssistantError(
             'Gemini API 金鑰驗證失敗，請檢查上方設定中的 API Key 是否正確。',
           );
+        } else if (isRateLimitError(rawMsg)) {
+          setAssistantError(
+            `模型「${targetModel}」與備援模型目前皆達 API 請求頻率或每日免費額度上限（HTTP 429）。請稍候再試，或點擊上方鑰匙圖示切換至 gemini-3.5-flash-lite。`,
+          );
         } else if (/no longer available|not found|404|not supported|deprecated/i.test(rawMsg)) {
           syncDraftFromCurrent(apiKey, targetModel);
           setSettingsOpen(true);
           setAssistantError(
-            `模型「${targetModel}」無法使用（${rawMsg}）。請於上方設定改選 gemini-3.8-flash 或 gemini-helium。`,
+            `模型「${targetModel}」無法使用（${rawMsg}）。請於上方設定改選 gemini-3.5-flash-lite 或 gemini-helium。`,
           );
         } else if (/paid|billing|free tier|PERMISSION_DENIED|403/i.test(rawMsg)) {
           syncDraftFromCurrent(apiKey, targetModel);
           setSettingsOpen(true);
           setAssistantError(
-            `此模型（${targetModel}）可能需要付費級 API Key 或無存取權限（${rawMsg}）。建議改選免費可用的 gemini-3.8-flash、gemini-helium 或 gemini-3.5-flash-lite。`,
-          );
-        } else if (/RESOURCE_EXHAUSTED|429/i.test(rawMsg)) {
-          setAssistantError(
-            '目前 API 請求頻率或額度已達上限，請稍候再試，或於設定切換為 gemini-3.5-flash-lite。',
+            `此模型（${targetModel}）可能需要付費級 API Key 或無存取權限（${rawMsg}）。建議改選免費可用的 gemini-3.5-flash-lite 或 gemini-helium。`,
           );
         } else if (isTransientOverloadError(rawMsg)) {
           setAssistantError(
