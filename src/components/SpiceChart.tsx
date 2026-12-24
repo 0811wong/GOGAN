@@ -364,13 +364,6 @@ export const LinearXYChart: React.FC<SeriesChartProps> = ({
 }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
-  const W = 680;
-  const H = 240;
-  const padL = 62;
-  const padR = 42;
-  const padT = 18;
-  const padB = 34;
-
   if (xValues.length < 2 || series.length === 0) {
     return (
       <div className="p-6 text-center text-sm text-[var(--ink-muted)]">
@@ -379,28 +372,58 @@ export const LinearXYChart: React.FC<SeriesChartProps> = ({
     );
   }
 
+  const primaryUnit = series[0]?.unit ?? '';
+  const primarySeries = series.filter((s) => s.unit === primaryUnit);
+  const secondarySeries = series.filter((s) => s.unit !== primaryUnit);
+  const hasDualAxis = primarySeries.length > 0 && secondarySeries.length > 0;
+  const secondaryUnit = hasDualAxis ? secondarySeries[0].unit : '';
+
+  const W = 680;
+  const H = 240;
+  const padL = 64;
+  const padR = hasDualAxis ? 68 : 42;
+  const padT = 18;
+  const padB = 34;
+
   const xMin = xValues[0];
   const xMax = xValues[xValues.length - 1];
   const xSpan = Math.max(1e-15, xMax - xMin);
 
-  const allY = series.flatMap((s) => s.values).filter(Number.isFinite);
-  let yMin = Math.min(...allY);
-  let yMax = Math.max(...allY);
-  if (Math.abs(yMax - yMin) < 1e-9) {
-    yMin -= 1;
-    yMax += 1;
-  } else {
-    const pad = (yMax - yMin) * 0.1;
-    yMin -= pad;
-    yMax += pad;
-  }
-  const ySpan = yMax - yMin;
+  const computeBounds = (list: typeof series) => {
+    const vals = list.flatMap((s) => s.values).filter(Number.isFinite);
+    let min = vals.length > 0 ? Math.min(...vals) : 0;
+    let max = vals.length > 0 ? Math.max(...vals) : 1;
+    if (Math.abs(max - min) < 1e-9) {
+      min -= 1;
+      max += 1;
+    } else {
+      const pad = (max - min) * 0.1;
+      min -= pad;
+      max += pad;
+    }
+    return { min, max, span: max - min };
+  };
+
+  const b1 = computeBounds(primarySeries);
+  const b2 = hasDualAxis ? computeBounds(secondarySeries) : b1;
 
   const xOf = (x: number) => padL + ((x - xMin) / xSpan) * (W - padL - padR);
-  const yOf = (y: number) => padT + ((yMax - y) / ySpan) * (H - padT - padB);
+  const yOf1 = (y: number) => padT + ((b1.max - y) / b1.span) * (H - padT - padB);
+  const yOf2 = (y: number) => padT + ((b2.max - y) / b2.span) * (H - padT - padB);
+  const yOfSeries = (unit: string, y: number) =>
+    hasDualAxis && unit !== primaryUnit ? yOf2(y) : yOf1(y);
 
-  const yTicks = [0, 0.25, 0.5, 0.75, 1].map((f) => yMin + f * ySpan);
-  const xTicks = [0, 0.25, 0.5, 0.75, 1].map((f) => xMin + f * xSpan);
+  const tickFracs = [0, 0.25, 0.5, 0.75, 1];
+  const yTicks1 = tickFracs.map((f) => b1.min + f * b1.span);
+  const yTicks2 = hasDualAxis ? tickFracs.map((f) => b2.min + f * b2.span) : [];
+  const xTicks = tickFracs.map((f) => xMin + f * xSpan);
+
+  const primaryAxisColor = hasDualAxis
+    ? TRACE_COLORS[series.findIndex((s) => s.unit === primaryUnit) % TRACE_COLORS.length]
+    : 'var(--ink-muted)';
+  const secondaryAxisColor = hasDualAxis
+    ? TRACE_COLORS[series.findIndex((s) => s.unit !== primaryUnit) % TRACE_COLORS.length]
+    : 'var(--ink-muted)';
 
   const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -433,6 +456,11 @@ export const LinearXYChart: React.FC<SeriesChartProps> = ({
                 style={{ backgroundColor: TRACE_COLORS[idx % TRACE_COLORS.length] }}
               />
               {s.label}
+              {hasDualAxis && (
+                <span className="text-[10.5px] text-[var(--ink-muted)]">
+                  {s.unit === primaryUnit ? '(左軸)' : '(右軸)'}
+                </span>
+              )}
             </span>
           ))}
         </div>
@@ -472,35 +500,50 @@ export const LinearXYChart: React.FC<SeriesChartProps> = ({
             </g>
           ))}
 
-          {yTicks.map((y, idx) => (
-            <g key={idx}>
+          {yTicks1.map((y, idx) => (
+            <g key={`l-${idx}`}>
               <line
                 x1={padL}
-                y1={yOf(y)}
+                y1={yOf1(y)}
                 x2={W - padR}
-                y2={yOf(y)}
+                y2={yOf1(y)}
                 stroke="var(--border-subtle)"
                 strokeWidth="1"
               />
               <text
                 x={padL - 8}
-                y={yOf(y) + 3.5}
+                y={yOf1(y) + 3.5}
                 textAnchor="end"
-                fill="var(--ink-muted)"
+                fill={primaryAxisColor}
                 fontSize="10"
                 fontFamily="var(--font-mono)"
               >
-                {formatEng(y, series[0]?.unit ?? '')}
+                {formatEng(y, primaryUnit)}
               </text>
             </g>
           ))}
 
-          {yMin < 0 && yMax > 0 && (
+          {hasDualAxis &&
+            yTicks2.map((y2, idx) => (
+              <text
+                key={`r-${idx}`}
+                x={W - padR + 8}
+                y={yOf2(y2) + 3.5}
+                textAnchor="start"
+                fill={secondaryAxisColor}
+                fontSize="10"
+                fontFamily="var(--font-mono)"
+              >
+                {formatEng(y2, secondaryUnit)}
+              </text>
+            ))}
+
+          {b1.min < 0 && b1.max > 0 && (
             <line
               x1={padL}
-              y1={yOf(0)}
+              y1={yOf1(0)}
               x2={W - padR}
-              y2={yOf(0)}
+              y2={yOf1(0)}
               stroke="var(--border-strong)"
               strokeWidth="1.2"
             />
@@ -508,7 +551,7 @@ export const LinearXYChart: React.FC<SeriesChartProps> = ({
 
           {series.map((s, idx) => {
             const pts = xValues
-              .map((x, i) => `${xOf(x).toFixed(1)},${yOf(s.values[i]).toFixed(1)}`)
+              .map((x, i) => `${xOf(x).toFixed(1)},${yOfSeries(s.unit, s.values[i]).toFixed(1)}`)
               .join(' ');
             return (
               <polyline
@@ -536,7 +579,7 @@ export const LinearXYChart: React.FC<SeriesChartProps> = ({
                 <circle
                   key={s.label}
                   cx={xOf(xValues[hoverIdx])}
-                  cy={yOf(s.values[hoverIdx])}
+                  cy={yOfSeries(s.unit, s.values[hoverIdx])}
                   r="4"
                   fill={TRACE_COLORS[idx % TRACE_COLORS.length]}
                   stroke="var(--bg-surface)"

@@ -24,12 +24,28 @@ function formatElementSummary(el: SpiceElement): string {
       return `VCVS Gain=${el.value}`;
     case 'G':
       return `VCCS gm=${el.value} S`;
+    case 'F':
+      return `CCCS (${el.modelName ?? 'V'}) Gain=${el.value}`;
+    case 'H':
+      return `CCVS (${el.modelName ?? 'V'}) Rm=${el.value}`;
+    case 'B':
+      return `Behavioral Source`;
     case 'D':
       return `Diode (${el.modelName ?? 'DEFAULT'})`;
     case 'M':
       return `MOSFET (${el.modelName ?? 'NMOS'})`;
     case 'S':
       return `Switch (${el.modelName ?? 'SW'})`;
+    case 'W':
+      return `CSwitch (${el.modelName ?? 'CSW'})`;
+    case 'Q':
+      return `BJT (${el.modelName ?? 'NPN'})`;
+    case 'J':
+      return `JFET (${el.modelName ?? 'NJF'})`;
+    case 'K':
+      return `Coupling (${el.modelName ?? 'L'}) k=${el.value}`;
+    case 'X':
+      return `Subckt (${el.modelName ?? 'SUBCKT'})`;
   }
 }
 

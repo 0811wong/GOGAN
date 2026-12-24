@@ -20,13 +20,90 @@ import { SpiceSchematic } from './SpiceSchematic';
 interface SpiceLabViewProps {
   initialNetlist?: string;
   initialTitle?: string;
+  initialChannels?: string[];
   onNetlistChange?: (netlist: string) => void;
   onNotify: (msg: string) => void;
+}
+
+const PRIORITY_PROBE_NODES = [
+  'vout',
+  'out',
+  'col',
+  'drain',
+  'sw',
+  'fb',
+  'n1',
+  'vin',
+  'in',
+  'base',
+  'gate',
+];
+
+function selectDefaultChannels(
+  result: SpiceSimulationResponse,
+  preferredNodes?: string[],
+  explicitChannels?: string[],
+): string[] {
+  const findNode = (rawName: string) =>
+    result.nodes.find((n) => n.toLowerCase() === rawName.toLowerCase());
+
+  if (explicitChannels && explicitChannels.length > 0) {
+    const validExplicit: string[] = [];
+    for (const ch of explicitChannels) {
+      if (ch.startsWith('V(') && ch.endsWith(')')) {
+        const matched = findNode(ch.slice(2, -1));
+        if (matched && !validExplicit.includes(`V(${matched})`)) {
+          validExplicit.push(`V(${matched})`);
+        }
+      } else if (ch.startsWith('I(') && ch.endsWith(')')) {
+        const hasCurrent =
+          Boolean(result.tran?.branchCurrents[ch]) ||
+          Boolean(result.dc?.branchCurrents[ch]);
+        if (hasCurrent && !validExplicit.includes(ch)) {
+          validExplicit.push(ch);
+        }
+      }
+    }
+    if (validExplicit.length > 0) return validExplicit;
+  }
+
+  const validPreferred = (preferredNodes || [])
+    .map((n) => findNode(n))
+    .filter((n): n is string => Boolean(n));
+
+  if (validPreferred.length > 0) {
+    const nextCh = validPreferred.slice(0, 2).map((n) => `V(${n})`);
+    if (result.tran?.branchCurrents['I(L1)'] && nextCh.length < 2) {
+      nextCh.push('I(L1)');
+    }
+    return nextCh;
+  }
+
+  const sortedByPriority = [...result.nodes].sort((a, b) => {
+    const ia = PRIORITY_PROBE_NODES.indexOf(a.toLowerCase());
+    const ib = PRIORITY_PROBE_NODES.indexOf(b.toLowerCase());
+    const pa = ia === -1 ? PRIORITY_PROBE_NODES.length : ia;
+    const pb = ib === -1 ? PRIORITY_PROBE_NODES.length : ib;
+    if (pa !== pb) return pa - pb;
+    return a.localeCompare(b, undefined, { numeric: true });
+  });
+
+  const nextCh: string[] = [];
+  if (sortedByPriority[0]) {
+    nextCh.push(`V(${sortedByPriority[0]})`);
+  }
+  if (result.tran?.branchCurrents['I(L1)']) {
+    nextCh.push('I(L1)');
+  } else if (sortedByPriority[1]) {
+    nextCh.push(`V(${sortedByPriority[1]})`);
+  }
+  return nextCh.length > 0 ? nextCh : result.nodes.slice(0, 2).map((n) => `V(${n})`);
 }
 
 export const SpiceLabView: React.FC<SpiceLabViewProps> = ({
   initialNetlist,
   initialTitle,
+  initialChannels,
   onNetlistChange,
   onNotify,
 }) => {
@@ -54,7 +131,11 @@ export const SpiceLabView: React.FC<SpiceLabViewProps> = ({
   const [apiTesting, setApiTesting] = useState(false);
   const [copiedSnippet, setCopiedSnippet] = useState(false);
 
-  const executeSimulation = async (codeToRun: string, preferredNodes?: string[]) => {
+  const executeSimulation = async (
+    codeToRun: string,
+    preferredNodes?: string[],
+    explicitChannels?: string[],
+  ) => {
     setSimLoading(true);
     setError(null);
     setParseFeedback(null);
@@ -62,14 +143,7 @@ export const SpiceLabView: React.FC<SpiceLabViewProps> = ({
       const result = await spiceClient.simulate(codeToRun);
       setSim(result);
 
-      // Select smart default channels
-      const validNodes = (preferredNodes || []).filter((n) => result.nodes.includes(n));
-      const fallbackNodes = validNodes.length > 0 ? validNodes : result.nodes.slice(0, 2);
-      const nextCh = fallbackNodes.map((n) => `V(${n})`);
-      if (result.tran?.branchCurrents['I(L1)'] && nextCh.length < 2) {
-        nextCh.push('I(L1)');
-      }
-      setSelectedChannels(nextCh);
+      setSelectedChannels(selectDefaultChannels(result, preferredNodes, explicitChannels));
 
       if (result.ac) setResultTab('AC');
       else if (result.tran) setResultTab('TRAN');
@@ -102,10 +176,10 @@ export const SpiceLabView: React.FC<SpiceLabViewProps> = ({
       setNetlist(initialNetlist);
       setSelectedPresetId('custom');
       setActiveTab('lab');
-      void executeSimulation(initialNetlist);
+      void executeSimulation(initialNetlist, undefined, initialChannels);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialNetlist, initialTitle]);
+  }, [initialNetlist, initialTitle, initialChannels]);
 
   const handleValidateSyntax = () => {
     setError(null);

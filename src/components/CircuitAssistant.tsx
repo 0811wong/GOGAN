@@ -3,11 +3,16 @@ import {
   Bot,
   Check,
   Copy,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  KeyRound,
   MessageSquare,
   Play,
   RotateCcw,
   Send,
   Square,
+  Trash2,
   X,
 } from 'lucide-react';
 
@@ -30,6 +35,77 @@ interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   error?: boolean;
+}
+
+const API_KEY_STORAGE = 'gogan_gemini_api_key_v1';
+const MODEL_STORAGE = 'gogan_gemini_model_v1';
+const DEFAULT_MODEL = 'gemini-2.5-flash';
+
+const MODEL_OPTIONS = [
+  { id: 'gemini-2.5-flash', label: 'gemini-2.5-flash（推薦・快速）' },
+  { id: 'gemini-2.5-pro', label: 'gemini-2.5-pro（進階推導）' },
+  { id: 'gemini-2.5-flash-lite', label: 'gemini-2.5-flash-lite（輕量省額度）' },
+] as const;
+
+const CIRCUIT_ASSISTANT_SYSTEM_INSTRUCTION = `你是「GOGAN 的電路設計」專屬的電子電路與 SPICE 模擬助教，專門協助使用者解決類比電路、電源轉換（Buck / LDO）、運算放大器（OPA）、功率半導體（MOSFET / BMS）、戴維寧等效、RC 濾波器與 Ngspice 電路模擬問題。
+
+回覆規範：
+1. 一律使用**繁體中文**與台灣電子工程常用術語（如電阻、電容、電感、波德圖、虛短虛斷、導通損耗、漣波、暫態模擬）。
+2. 先給清晰結論，再分點補充關鍵公式、直覺物理意義與實務選型注意事項；避免冗長空話，單次回覆控制在容易閱讀的篇幅。
+3. 數學公式使用易讀的純文字／Unicode 格式（例如 fc = 1 / (2πRC)、ΔI_L = (Vin − Vout)·D / (L·fsw)），不要輸出難以閱讀的原始 LaTeX 語法。
+4. 當使用者要求電路範例、參數驗算或 SPICE Netlist 時，請提供一段完整可直接在 **Ngspice 46** 執行的標準 Netlist，並用 \`\`\`spice ... \`\`\` 程式碼區塊包起來（必須含第一行 \`* 標題\`、接地節點 \`0\`、至少一個分析指令 \`.OP\` / \`.DC\` / \`.AC\` / \`.TRAN\`、以及結尾 \`.END\`；支援 R, C, L, V, I, E, G, F, H, B, D, M, S, W, Q, J, K, X 與 \`.SUBCKT / .ENDS\`，不使用 \`.include\` / \`.lib\` / \`.control\`）。
+5. 若使用者目前正在檢視特定章節或 Netlist（會附在脈絡資訊中），優先結合該章節內容與元件數值作答。`;
+
+function readStorage(key: string): string {
+  try {
+    return (window.localStorage.getItem(key) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function writeStorage(key: string, value: string): void {
+  try {
+    if (value) window.localStorage.setItem(key, value);
+    else window.localStorage.removeItem(key);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function buildGeminiContents(
+  question: string,
+  history: Array<{ role: 'user' | 'assistant'; content: string }>,
+  context: AssistantContextInfo,
+) {
+  const contextLines: string[] = [];
+  if (context.chapterTitle) {
+    contextLines.push(`使用者目前瀏覽頁面：${context.chapterTitle.slice(0, 140)}`);
+  } else if (context.viewName) {
+    contextLines.push(`使用者目前瀏覽頁面：${context.viewName.slice(0, 140)}`);
+  }
+  if (context.chapterSummary) {
+    contextLines.push(`章節摘要：${context.chapterSummary.slice(0, 300)}`);
+  }
+  if (context.activeNetlist) {
+    contextLines.push(`目前 SPICE 編輯器 Netlist：\n${context.activeNetlist.slice(0, 2200)}`);
+  }
+  const contextBlock =
+    contextLines.length > 0
+      ? `[當前網站學習脈絡]\n${contextLines.join('\n').slice(0, 4000)}\n\n`
+      : '';
+
+  const contents = history.slice(-10).map((m) => ({
+    role: m.role === 'user' ? 'user' : 'model',
+    parts: [{ text: m.content.slice(0, 3000) }],
+  }));
+
+  contents.push({
+    role: 'user',
+    parts: [{ text: `${contextBlock}${question}` }],
+  });
+
+  return contents;
 }
 
 const STARTER_PROMPTS: Record<string, string[]> = {
@@ -264,9 +340,24 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [streaming, setStreaming] = useState(false);
 
+  // BYOK & dual-track backend detection
+  const [apiKey, setApiKey] = useState<string>(() => readStorage(API_KEY_STORAGE));
+  const [model, setModel] = useState<string>(() => {
+    const saved = readStorage(MODEL_STORAGE);
+    return MODEL_OPTIONS.some((o) => o.id === saved) ? saved : DEFAULT_MODEL;
+  });
+  const [serverReady, setServerReady] = useState<boolean | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [draftKey, setDraftKey] = useState<string>('');
+  const [draftModel, setDraftModel] = useState<string>(DEFAULT_MODEL);
+  const [showKey, setShowKey] = useState(false);
+
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const keyInputRef = useRef<HTMLInputElement>(null);
+  const probedRef = useRef(false);
+  const autoOpenedSettingsRef = useRef(false);
 
   const starters = STARTER_PROMPTS[context.viewId] || STARTER_PROMPTS.default;
 
@@ -277,10 +368,75 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
   }, [messages, streaming, open]);
 
   useEffect(() => {
-    if (open) {
-      setTimeout(() => inputRef.current?.focus(), 60);
+    if (!open) return;
+    if (!probedRef.current) {
+      probedRef.current = true;
+      void (async () => {
+        try {
+          const resp = await fetch('./api/assistant/health', {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+          });
+          const ct = resp.headers.get('content-type') || '';
+          if (resp.ok && ct.includes('application/json')) {
+            const data = (await resp.json()) as { configured?: boolean };
+            setServerReady(Boolean(data?.configured));
+          } else {
+            setServerReady(false);
+          }
+        } catch {
+          setServerReady(false);
+        }
+      })();
     }
+    setTimeout(() => inputRef.current?.focus(), 60);
   }, [open]);
+
+  // Auto-expand settings once when static host has no backend and user hasn't saved a key
+  useEffect(() => {
+    if (open && !apiKey && serverReady === false && !autoOpenedSettingsRef.current) {
+      autoOpenedSettingsRef.current = true;
+      setDraftKey('');
+      setDraftModel(model);
+      setSettingsOpen(true);
+    }
+  }, [open, apiKey, serverReady, model]);
+
+  const toggleSettings = () => {
+    setSettingsOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setDraftKey(apiKey);
+        setDraftModel(model);
+        setShowKey(false);
+        setTimeout(() => keyInputRef.current?.focus(), 60);
+      }
+      return next;
+    });
+  };
+
+  const handleSaveSettings = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanedKey = draftKey.trim();
+    const chosenModel = MODEL_OPTIONS.some((o) => o.id === draftModel)
+      ? draftModel
+      : DEFAULT_MODEL;
+    setApiKey(cleanedKey);
+    setModel(chosenModel);
+    writeStorage(API_KEY_STORAGE, cleanedKey);
+    writeStorage(MODEL_STORAGE, chosenModel);
+    setSettingsOpen(false);
+    setShowKey(false);
+    onNotify(cleanedKey ? '已儲存本機 Gemini API Key 與模型設定' : '已更新模型設定');
+  };
+
+  const handleClearKey = () => {
+    setApiKey('');
+    setDraftKey('');
+    setShowKey(false);
+    writeStorage(API_KEY_STORAGE, '');
+    onNotify('已清除本機儲存的 Gemini API Key');
+  };
 
   const stopStreaming = () => {
     abortRef.current?.abort();
@@ -297,16 +453,36 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
     const question = (rawText ?? input).trim();
     if (!question || streaming) return;
 
+    const historySnapshot = messages
+      .filter((m) => !m.error && m.content.trim().length > 0)
+      .slice(-10)
+      .map((m) => ({ role: m.role, content: m.content }));
+
+    // Case C: Static host with neither local API key nor configured backend
+    if (!apiKey && !serverReady) {
+      setDraftKey('');
+      setDraftModel(model);
+      setSettingsOpen(true);
+      setTimeout(() => keyInputRef.current?.focus(), 60);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `g-${Date.now()}`,
+          role: 'assistant',
+          error: true,
+          content:
+            '目前為純靜態網頁模式（無後端伺服器）。請先在上方「Gemini API 金鑰設定」填入你自己的 API Key（僅保存在本機瀏覽器 localStorage），儲存後即可開始提問與生成 Ngspice Netlist。',
+        },
+      ]);
+      return;
+    }
+
     const userMsg: ChatMessage = {
       id: `u-${Date.now()}`,
       role: 'user',
       content: question,
     };
     const assistantId = `a-${Date.now() + 1}`;
-    const historySnapshot = messages
-      .filter((m) => !m.error && m.content.trim().length > 0)
-      .slice(-10)
-      .map((m) => ({ role: m.role, content: m.content }));
 
     setMessages((prev) => [
       ...prev,
@@ -319,83 +495,203 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
     const controller = new AbortController();
     abortRef.current = controller;
 
+    const appendDelta = (text: string) => {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === assistantId ? { ...m, content: m.content + text } : m,
+        ),
+      );
+    };
+
+    const setAssistantError = (errText: string) => {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === assistantId
+            ? { ...m, content: m.content || errText, error: !m.content }
+            : m,
+        ),
+      );
+    };
+
     try {
-      const resp = await fetch('/api/assistant/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          message: question,
-          history: historySnapshot,
-          context: {
-            viewName: context.viewName,
-            chapterTitle: context.chapterTitle,
-            chapterSummary: context.chapterSummary,
-            activeNetlist: context.activeNetlist,
+      if (apiKey) {
+        // Case A: Pure-frontend BYOK direct streaming call to Gemini API
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+          model,
+        )}:streamGenerateContent?alt=sse`;
+        const resp = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
           },
-        }),
-      });
+          signal: controller.signal,
+          body: JSON.stringify({
+            systemInstruction: {
+              parts: [{ text: CIRCUIT_ASSISTANT_SYSTEM_INSTRUCTION }],
+            },
+            contents: buildGeminiContents(question, historySnapshot, context),
+            generationConfig: {
+              temperature: 0.35,
+            },
+          }),
+        });
 
-      const contentType = resp.headers.get('content-type') || '';
-      if (!resp.ok || !contentType.includes('text/event-stream')) {
-        let errText = '小助手暫時無法連線（請確認後端服務狀態）。';
-        try {
-          const errJson = await resp.json();
-          if (errJson?.error) errText = String(errJson.error);
-        } catch {
-          // ignore json parse error
+        if (!resp.ok) {
+          let rawErr = '';
+          try {
+            const errJson = (await resp.json()) as { error?: { message?: string } };
+            rawErr = errJson?.error?.message || '';
+          } catch {
+            // ignore json parse error
+          }
+          if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
+            setSettingsOpen(true);
+            setDraftKey(apiKey);
+            setDraftModel(model);
+            setAssistantError(
+              'Gemini API 金鑰驗證失敗或權限不足，請檢查上方設定中的 API Key 是否正確。',
+            );
+          } else if (resp.status === 429) {
+            setAssistantError('目前 API 請求頻率或額度已達上限，請稍候再試。');
+          } else {
+            setAssistantError(rawErr ? `Gemini API 錯誤：${rawErr}` : `Gemini API 連線失敗（HTTP ${resp.status}）。`);
+          }
+          return;
         }
-        setMessages((prev) =>
-          prev.map((m) => (m.id === assistantId ? { ...m, content: errText, error: true } : m)),
-        );
-        return;
-      }
 
-      const reader = resp.body?.getReader();
-      if (!reader) {
-        throw new Error('瀏覽器不支援串流讀取');
-      }
+        const reader = resp.body?.getReader();
+        if (!reader) {
+          throw new Error('瀏覽器不支援串流讀取');
+        }
 
-      const decoder = new TextDecoder();
-      let buffer = '';
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let emitted = false;
 
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
+        const processFrame = (frame: string) => {
+          const dataLines = frame
+            .split('\n')
+            .filter((l) => l.startsWith('data:'))
+            .map((l) => l.slice(5).trim());
+          for (const rawData of dataLines) {
+            if (!rawData || rawData === '[DONE]') continue;
+            try {
+              const payload = JSON.parse(rawData) as {
+                candidates?: Array<{
+                  content?: {
+                    parts?: Array<{ text?: string; thought?: boolean }>;
+                  };
+                }>;
+                error?: { message?: string };
+              };
+              if (payload.error?.message) {
+                setAssistantError(`Gemini API 錯誤：${payload.error.message}`);
+                return;
+              }
+              const parts = payload.candidates?.[0]?.content?.parts || [];
+              for (const part of parts) {
+                if (part.thought !== true && typeof part.text === 'string' && part.text.length > 0) {
+                  emitted = true;
+                  appendDelta(part.text);
+                }
+              }
+            } catch {
+              // ignore malformed chunk
+            }
+          }
+        };
 
-        const chunks = buffer.split('\n\n');
-        buffer = chunks.pop() || '';
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
 
-        for (const chunk of chunks) {
+          const chunks = buffer.split('\n\n');
+          buffer = chunks.pop() || '';
+          for (const chunk of chunks) {
+            processFrame(chunk);
+          }
+        }
+        if (buffer.trim()) {
+          processFrame(buffer);
+        }
+        if (!emitted) {
+          setAssistantError('小助手未回傳文字內容，請確認模型或稍後再試。');
+        }
+      } else {
+        // Case B: Local or hosted backend SSE endpoint
+        const resp = await fetch('./api/assistant/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            message: question,
+            history: historySnapshot,
+            context: {
+              viewName: context.viewName,
+              chapterTitle: context.chapterTitle,
+              chapterSummary: context.chapterSummary,
+              activeNetlist: context.activeNetlist,
+            },
+          }),
+        });
+
+        const contentType = resp.headers.get('content-type') || '';
+        if (!resp.ok || !contentType.includes('text/event-stream')) {
+          let errText = '小助手暫時無法連線（請確認後端服務狀態或改用本機 API Key）。';
+          try {
+            const errJson = await resp.json();
+            if (errJson?.error) errText = String(errJson.error);
+          } catch {
+            // ignore json parse error
+          }
+          setAssistantError(errText);
+          return;
+        }
+
+        const reader = resp.body?.getReader();
+        if (!reader) {
+          throw new Error('瀏覽器不支援串流讀取');
+        }
+
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        const processServerChunk = (chunk: string) => {
           const line = chunk
             .split('\n')
-            .find((l) => l.startsWith('data: '));
-          if (!line) continue;
+            .find((l) => l.startsWith('data:'));
+          if (!line) return;
           try {
-            const payload = JSON.parse(line.slice(6)) as {
+            const payload = JSON.parse(line.slice(5).trim()) as {
               type?: string;
               text?: string;
               error?: string;
             };
             if (payload.type === 'delta' && payload.text) {
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === assistantId ? { ...m, content: m.content + payload.text } : m,
-                ),
-              );
+              appendDelta(payload.text);
             } else if (payload.type === 'error' && payload.error) {
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === assistantId
-                    ? { ...m, content: m.content || payload.error || '發生錯誤', error: !m.content }
-                    : m,
-                ),
-              );
+              setAssistantError(payload.error);
             }
           } catch {
             // ignore malformed chunk
           }
+        };
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+
+          const chunks = buffer.split('\n\n');
+          buffer = chunks.pop() || '';
+          for (const chunk of chunks) {
+            processServerChunk(chunk);
+          }
+        }
+        if (buffer.trim()) {
+          processServerChunk(buffer);
         }
       }
     } catch (err: unknown) {
@@ -406,17 +702,7 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
           ),
         );
       } else {
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === assistantId
-              ? {
-                  ...m,
-                  content: '無法連線至電路小助手服務，請稍後再試。',
-                  error: true,
-                }
-              : m,
-          ),
-        );
+        setAssistantError('無法連線至 Gemini API 或電路小助手服務，請檢查網路與金鑰設定。');
       }
     } finally {
       abortRef.current = null;
@@ -438,6 +724,20 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
     onNotify('已將 Netlist 帶入 Ngspice 46 模擬實驗室');
   };
 
+  const modeBadgeText = apiKey
+    ? '本機金鑰直連'
+    : serverReady === true
+      ? '伺服器已連線'
+      : serverReady === false
+        ? '需設定 API Key'
+        : '偵測連線模式...';
+
+  const modeBadgeClass = apiKey
+    ? 'bg-[var(--trace-on-soft)] text-[var(--trace-on)]'
+    : serverReady === true
+      ? 'bg-[var(--accent-soft)] text-[var(--trace-accent)]'
+      : 'bg-[var(--trace-off-soft)] text-[var(--trace-off)]';
+
   return (
     <>
       {/* Floating Launcher Button */}
@@ -457,7 +757,7 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
       {open && (
         <section
           aria-label="電路設計小助手"
-          className="fixed right-3 bottom-3 z-50 flex h-[min(620px,calc(100vh-24px))] w-[min(430px,calc(100vw-24px))] flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl sm:right-5 sm:bottom-5"
+          className="fixed right-3 bottom-3 z-50 flex h-[min(640px,calc(100vh-24px))] w-[min(430px,calc(100vw-24px))] flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl sm:right-5 sm:bottom-5"
         >
           {/* Header */}
           <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-4 py-3">
@@ -466,8 +766,15 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
                 <Bot className="h-4 w-4" />
               </div>
               <div className="min-w-0">
-                <div className="truncate text-sm font-bold text-[var(--ink-primary)]">
-                  電路設計小助手
+                <div className="flex items-center gap-1.5">
+                  <span className="truncate text-sm font-bold text-[var(--ink-primary)]">
+                    電路設計小助手
+                  </span>
+                  <span
+                    className={`shrink-0 rounded-full px-1.5 py-0.5 font-mono-num text-[10px] font-semibold ${modeBadgeClass}`}
+                  >
+                    {modeBadgeText}
+                  </span>
                 </div>
                 <div className="truncate font-mono-num text-[11px] text-[var(--ink-muted)]">
                   目前脈絡：{context.chapterTitle || context.viewName}
@@ -476,6 +783,19 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
             </div>
 
             <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={toggleSettings}
+                title="API 金鑰與模型設定"
+                aria-label="API 金鑰與模型設定"
+                className={`rounded-lg p-1.5 transition-colors ${
+                  settingsOpen || (!apiKey && serverReady === false)
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                    : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)]'
+                }`}
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+              </button>
               {messages.length > 0 && (
                 <button
                   type="button"
@@ -498,6 +818,86 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Collapsible BYOK Settings Drawer */}
+          {settingsOpen && (
+            <form
+              onSubmit={handleSaveSettings}
+              className="border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-4 py-3 text-xs space-y-2.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-[var(--ink-primary)]">Gemini API 金鑰設定（BYOK）</span>
+                <a
+                  href="https://aistudio.google.com/apikey"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-medium text-[var(--accent)] hover:underline whitespace-nowrap"
+                >
+                  取得免費 Gemini API Key
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <div className="relative flex-1">
+                  <input
+                    ref={keyInputRef}
+                    type={showKey ? 'text' : 'password'}
+                    value={draftKey}
+                    onChange={(e) => setDraftKey(e.target.value)}
+                    placeholder="貼上你的 Gemini API Key（AIza...）"
+                    aria-label="Gemini API Key"
+                    autoComplete="off"
+                    className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] py-1.5 pr-8 pl-2.5 font-mono-num text-[11.5px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowKey((s) => !s)}
+                    aria-label={showKey ? '隱藏金鑰' : '顯示金鑰'}
+                    className="absolute top-1/2 right-2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                  >
+                    {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <select
+                  value={draftModel}
+                  onChange={(e) => setDraftModel(e.target.value)}
+                  aria-label="選擇 Gemini 模型"
+                  className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono-num text-[11px] text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
+                >
+                  {MODEL_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="submit"
+                  className="shrink-0 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
+                >
+                  儲存金鑰
+                </button>
+                {(apiKey || draftKey) && (
+                  <button
+                    type="button"
+                    onClick={handleClearKey}
+                    aria-label="清除金鑰"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1.5 text-[11.5px] font-medium text-[var(--trace-err)] hover:border-[var(--trace-err)]"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    清除
+                  </button>
+                )}
+              </div>
+
+              <p className="text-[10.5px] leading-snug text-[var(--ink-muted)]">
+                金鑰僅保存在此瀏覽器本機 <code>localStorage</code>，直接連線 Google Gemini API，不會上傳至 GitHub Repo 或其他伺服器。
+              </p>
+            </form>
+          )}
 
           {/* Messages Area */}
           <div ref={scrollRef} className="flex-1 space-y-3.5 overflow-y-auto px-4 py-4">

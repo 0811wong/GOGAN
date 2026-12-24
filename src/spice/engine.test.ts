@@ -122,3 +122,84 @@ test('Parser rejects missing ground and invalid netlists cleanly', () => {
   const empty = parseNetlist('   ');
   assert.ok(empty.errors.length > 0);
 });
+
+test('Ngspice 46 NPN BJT (Q1) .OP parses and simulates cleanly', async () => {
+  const res = await simulateNetlist(`* BJT test
+VCC vcc 0 DC 5
+RB vcc base 100k
+RC vcc col 2k
+Q1 col base 0 QMOD
+.MODEL QMOD NPN(BF=100)
+.OP
+.END`);
+
+  assert.equal(res.ok, true);
+  assert.ok(res.elements.some((e) => e.name === 'Q1' && e.type === 'Q'));
+  assert.ok(res.op?.converged);
+  assert.ok(res.op.nodeVoltages.base > 0.5 && res.op.nodeVoltages.base < 0.9);
+  assert.ok(res.op.nodeVoltages.col > 0.05 && res.op.nodeVoltages.col < 1.5);
+});
+
+test('Ngspice 46 .SUBCKT + X1 attenuator simulates cleanly without stripping .ENDS', async () => {
+  const res = await simulateNetlist(`* Subcircuit Divider Test
+.SUBCKT DIV2 in out ref
+R1 in out 10k
+R2 out ref 10k
+.ENDS DIV2
+Vin in 0 DC 10
+X1 in mid 0 DIV2
+Rload mid 0 100Meg
+.OP
+.END`);
+
+  assert.equal(res.ok, true);
+  assert.ok(res.elements.some((e) => e.name === 'X1' && e.type === 'X'));
+  assert.ok(res.op?.converged);
+  assert.ok(Math.abs(res.op.nodeVoltages.mid - 5.0) < 1e-2, `Expected mid ≈ 5V, got ${res.op.nodeVoltages.mid}`);
+});
+
+test('Ngspice 46 coupled inductors (K1) and JFET (J1) simulate cleanly', async () => {
+  const kRes = await simulateNetlist(`* Coupled Inductor Transformer AC Test
+Vin in 0 DC 0 AC 1
+Rs in p 10
+L1 p 0 1m
+L2 s 0 4m
+K1 L1 L2 0.99
+Rload s 0 1k
+.AC DEC 10 1k 100k
+.END`);
+
+  assert.equal(kRes.ok, true);
+  assert.ok(kRes.elements.some((e) => e.name === 'K1' && e.type === 'K'));
+  assert.ok(kRes.ac?.nodes.s);
+
+  const jRes = await simulateNetlist(`* JFET Common Source OP Test
+Vdd vdd 0 DC 12
+Rd vdd drain 2k
+Rg gate 0 1Meg
+Rs src 0 500
+J1 drain gate src JMOD
+.MODEL JMOD NJF(VTO=-2 BETA=1m)
+.OP
+.END`);
+
+  assert.equal(jRes.ok, true);
+  assert.ok(jRes.elements.some((e) => e.name === 'J1' && e.type === 'J'));
+  assert.ok(jRes.op?.converged);
+  assert.ok(jRes.op.nodeVoltages.drain > 0 && jRes.op.nodeVoltages.drain < 12);
+});
+
+test('Ngspice 46 normalizes GND alias and 3-terminal MOSFET shorthand', async () => {
+  const res = await simulateNetlist(`* GND Alias & 3-terminal NMOS
+Vdd vdd GND DC 12
+Vgs gate GND DC 10
+Rload vdd drain 2.4
+M1 drain gate GND NMOS_PWR
+.MODEL NMOS_PWR NMOS(VTO=2.0 KP=12.5 LAMBDA=0.01)
+.OP
+.END`);
+
+  assert.equal(res.ok, true);
+  assert.ok(res.op?.converged);
+  assert.ok(res.op.nodeVoltages.drain > 0 && res.op.nodeVoltages.drain < 2.0);
+});

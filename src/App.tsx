@@ -47,7 +47,12 @@ export default function App() {
   );
 
   // SPICE Lab handoff state when launched from any chapter or assistant
-  const [labPayload, setLabPayload] = useState<{ netlist?: string; title?: string; seq: number }>({
+  const [labPayload, setLabPayload] = useState<{
+    netlist?: string;
+    title?: string;
+    channels?: string[];
+    seq: number;
+  }>({
     seq: 0,
   });
   const [liveLabNetlist, setLiveLabNetlist] = useState<string>('');
@@ -137,8 +142,13 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const handleOpenInLab = (netlist: string, title: string) => {
-    setLabPayload((prev) => ({ netlist, title, seq: prev.seq + 1 }));
+  const handleOpenInLab = (netlist: string, title: string, preferredChannels?: string[]) => {
+    setLabPayload((prev) => ({
+      netlist,
+      title,
+      channels: preferredChannels,
+      seq: prev.seq + 1,
+    }));
     navigateTo('spice');
     notify(`已將「${title}」送入 SPICE 實驗室`);
   };
@@ -488,12 +498,13 @@ export default function App() {
         </aside>
 
         {/* Main Interactive Stage */}
-        <main className="min-w-0 flex-1 px-4 py-6 sm:px-8 lg:px-10 lg:py-8">
+        <main className="min-w-0 flex-1 px-4 pt-6 pb-24 sm:px-8 sm:pt-6 sm:pb-28 lg:px-10 lg:pt-8">
           <div className="mx-auto max-w-[1100px]">
             {activeView === 'spice' ? (
               <SpiceLabView
                 initialNetlist={labPayload.netlist}
                 initialTitle={labPayload.title}
+                initialChannels={labPayload.channels}
                 onNetlistChange={setLiveLabNetlist}
                 onNotify={notify}
               />

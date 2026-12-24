@@ -415,6 +415,29 @@ function parseSourceSpec(
       continue;
     }
 
+    if (upper.startsWith('EXP')) {
+      let inner = '';
+      if (tok.includes('(')) {
+        inner = tok.slice(tok.indexOf('(') + 1, tok.lastIndexOf(')'));
+        i += 1;
+      } else if (tokens[i + 1]?.startsWith('(')) {
+        inner = tokens[i + 1].slice(1, -1);
+        i += 2;
+      } else {
+        return { dc, acMag, acPhaseDeg, error: 'EXP 語法需為 EXP(v1 v2 [td1 [tau1 [td2 [tau2]]]])' };
+      }
+      const args = inner
+        .split(/[\s,]+/)
+        .filter(Boolean)
+        .map((a) => parseSpiceNumber(a, params));
+      if (args.length < 2 || args.some((n) => !Number.isFinite(n))) {
+        return { dc, acMag, acPhaseDeg, error: 'EXP 至少需要 2 個有效數值參數：EXP(v1 v2 ...)' };
+      }
+      waveform = { type: 'EXP', params: args };
+      if (dc === 0) dc = args[0];
+      continue;
+    }
+
     // Bare numeric value -> shorthand DC value
     const num = parseSpiceNumber(tok, params);
     if (Number.isFinite(num)) {
@@ -485,7 +508,7 @@ export function parseNetlist(rawNetlist: string): ParsedNetlist {
       // If first line doesn't look like a SPICE directive or valid element with >=3 tokens, treat as title
       const firstToks = tokenizeLine(trimmed);
       const lead = trimmed[0].toUpperCase();
-      const looksLikeElement = 'RCLVIEGDMS'.includes(lead) && firstToks.length >= 4;
+      const looksLikeElement = 'RCLVIEGFHBDMSWQJKX'.includes(lead) && firstToks.length >= 3;
       if (!trimmed.startsWith('.') && !looksLikeElement) {
         title = trimmed;
         continue;
@@ -501,14 +524,39 @@ export function parseNetlist(rawNetlist: string): ParsedNetlist {
     }
   }
 
-  // Pass 1: .PARAM and .MODEL so elements can reference them in any order
+  // Pass 1: .PARAM and .MODEL (outside .SUBCKT blocks) so elements can reference them in any order
   const deferredLines: Array<{ lineNum: number; text: string }> = [];
+  let pass1SubcktDepth = 0;
   for (const entry of joinedLines) {
     const tokens = tokenizeLine(entry.text);
     if (tokens.length === 0) continue;
     const cmd = tokens[0].toUpperCase();
 
     if (cmd === '.END') break;
+
+    if (cmd === '.SUBCKT') {
+      if (tokens.length < 3) {
+        errors.push({ line: entry.lineNum, message: '.SUBCKT 語法：.SUBCKT <name> <node1> [node2 ...]' });
+      }
+      pass1SubcktDepth++;
+      deferredLines.push(entry);
+      continue;
+    }
+
+    if (cmd === '.ENDS') {
+      if (pass1SubcktDepth > 0) {
+        pass1SubcktDepth--;
+        deferredLines.push(entry);
+      } else {
+        warnings.push({ line: entry.lineNum, message: '忽略多餘的 .ENDS 指令（找不到對應的 .SUBCKT）。' });
+      }
+      continue;
+    }
+
+    if (pass1SubcktDepth > 0) {
+      deferredLines.push(entry);
+      continue;
+    }
 
     if (cmd === '.PARAM') {
       const kv = parseKeyValParams(tokens.slice(1), params);
@@ -518,18 +566,22 @@ export function parseNetlist(rawNetlist: string): ParsedNetlist {
 
     if (cmd === '.MODEL') {
       if (tokens.length < 3) {
-        errors.push({ line: entry.lineNum, message: '.MODEL 語法錯誤，格式：.MODEL <name> <D|NMOS|PMOS|SW>(params...)' });
+        errors.push({
+          line: entry.lineNum,
+          message: '.MODEL 語法錯誤，格式：.MODEL <name> <D|NMOS|PMOS|SW|CSW|NPN|PNP|NJF|PJF>(params...)',
+        });
         continue;
       }
       const modelName = tokens[1].toUpperCase();
       const rest = tokens.slice(2).join(' ');
-      const kindMatch = rest.match(/^(D|NMOS|PMOS|SW|VSWITCH)\s*(?:\((.*)\))?/i);
+      const kindMatch = rest.match(/^(D|NMOS|PMOS|SW|VSWITCH|CSW|ISWITCH|NPN|PNP|NJF|PJF|R|C|L)\s*(?:\((.*)\))?/i);
       if (!kindMatch) {
         warnings.push({ line: entry.lineNum, message: `忽略不支援的 .MODEL 類型：${tokens[2]}` });
         continue;
       }
       let kind = kindMatch[1].toUpperCase();
       if (kind === 'VSWITCH') kind = 'SW';
+      if (kind === 'ISWITCH') kind = 'CSW';
       const innerTokens = kindMatch[2] ? kindMatch[2].split(/[\s,]+/).filter(Boolean) : tokens.slice(3);
       models[modelName] = {
         name: modelName,
@@ -545,12 +597,30 @@ export function parseNetlist(rawNetlist: string): ParsedNetlist {
   // Pass 2: Elements and Analyses
   const seenNames = new Set<string>();
   const normalizedLines: string[] = [`* ${title}`];
+  let subcktDepth = 0;
 
   for (const entry of deferredLines) {
     const tokens = tokenizeLine(entry.text);
     if (tokens.length === 0) continue;
     const head = tokens[0];
     const upperHead = head.toUpperCase();
+
+    if (upperHead === '.SUBCKT') {
+      subcktDepth++;
+      normalizedLines.push(entry.text);
+      continue;
+    }
+    if (upperHead === '.ENDS') {
+      if (subcktDepth > 0) {
+        subcktDepth--;
+        normalizedLines.push(entry.text);
+      }
+      continue;
+    }
+    if (subcktDepth > 0) {
+      normalizedLines.push(entry.text);
+      continue;
+    }
 
     if (head.startsWith('.')) {
       if (upperHead === '.OP') {
@@ -618,7 +688,16 @@ export function parseNetlist(rawNetlist: string): ParsedNetlist {
             normalizedLines.push(`.TRAN ${tStep} ${tStop}${tStart > 0 ? ` ${tStart}` : ''}${uic ? ' UIC' : ''}`);
           }
         }
-      } else if (upperHead === '.PROBE' || upperHead === '.PRINT' || upperHead === '.PLOT' || upperHead === '.OPTIONS') {
+      } else if (upperHead === '.IC' || upperHead === '.NODESET' || upperHead === '.TEMP') {
+        normalizedLines.push(entry.text);
+      } else if (
+        upperHead === '.GLOBAL' ||
+        upperHead === '.PROBE' ||
+        upperHead === '.PRINT' ||
+        upperHead === '.PLOT' ||
+        upperHead === '.OPTIONS' ||
+        upperHead === '.OPTION'
+      ) {
         // Accepted metadata directive
       } else {
         warnings.push({ line: entry.lineNum, message: `忽略未使用的指令：${head}` });
@@ -627,8 +706,11 @@ export function parseNetlist(rawNetlist: string): ParsedNetlist {
     }
 
     const type = upperHead[0];
-    if (!'RCLVIEGDMS'.includes(type)) {
-      errors.push({ line: entry.lineNum, message: `不支援的元件類型「${head}」（支援 R, C, L, V, I, E, G, D, M, S）。` });
+    if (!'RCLVIEGFHBDMSWQJKX'.includes(type)) {
+      errors.push({
+        line: entry.lineNum,
+        message: `不支援的元件類型「${head}」（支援 R, C, L, V, I, E, G, F, H, B, D, M, S, W, Q, J, K, X）。`,
+      });
       continue;
     }
 
@@ -717,6 +799,44 @@ export function parseNetlist(rawNetlist: string): ParsedNetlist {
         raw: entry.text,
       });
       normalizedLines.push(entry.text);
+    } else if (type === 'F' || type === 'H') {
+      if (tokens.length < 5) {
+        errors.push({ line: entry.lineNum, message: `${head} 格式：${head} out+ out- Vctrl gain` });
+        continue;
+      }
+      const nodes = addNodes([tokens[1], tokens[2]]);
+      const modelName = tokens[3].toUpperCase();
+      const value = parseSpiceNumber(tokens[4], params);
+      if (!Number.isFinite(value)) {
+        errors.push({ line: entry.lineNum, message: `${head} 增益無效：${tokens[4]}` });
+        continue;
+      }
+      elements.push({
+        name: upperHead,
+        type,
+        nodes,
+        modelName,
+        value,
+        params: parseKeyValParams(tokens.slice(5), params),
+        line: entry.lineNum,
+        raw: entry.text,
+      });
+      normalizedLines.push(entry.text);
+    } else if (type === 'B') {
+      if (tokens.length < 4) {
+        errors.push({ line: entry.lineNum, message: `${head} 格式：B1 n+ n- V=<expr> 或 I=<expr>` });
+        continue;
+      }
+      const nodes = addNodes([tokens[1], tokens[2]]);
+      elements.push({
+        name: upperHead,
+        type: 'B',
+        nodes,
+        params: {},
+        line: entry.lineNum,
+        raw: entry.text,
+      });
+      normalizedLines.push(entry.text);
     } else if (type === 'D') {
       if (tokens.length < 3) {
         errors.push({ line: entry.lineNum, message: `${head} 需要陽極與陰極節點（格式：D1 anode cathode [MODEL]）。` });
@@ -764,6 +884,119 @@ export function parseNetlist(rawNetlist: string): ParsedNetlist {
         raw: entry.text,
       });
       normalizedLines.push(entry.text);
+    } else if (type === 'Q') {
+      // Qname nc nb ne [ns] model [area] [params...]
+      if (tokens.length < 5) {
+        errors.push({ line: entry.lineNum, message: `${head} 格式：Q1 collector base emitter [substrate] model` });
+        continue;
+      }
+      let nodes: string[];
+      let modelIdx = 4;
+      if (tokens.length === 5) {
+        nodes = addNodes([tokens[1], tokens[2], tokens[3]]);
+        modelIdx = 4;
+      } else {
+        const tok4Upper = tokens[4].toUpperCase();
+        const tok5Upper = tokens[5].toUpperCase();
+        const isThreeNode =
+          Boolean(models[tok4Upper]) ||
+          tok4Upper === 'NPN' ||
+          tok4Upper === 'PNP' ||
+          tokens[5].includes('=') ||
+          tok5Upper === 'OFF' ||
+          Number.isFinite(parseSpiceNumber(tokens[5], params));
+        if (isThreeNode) {
+          nodes = addNodes([tokens[1], tokens[2], tokens[3]]);
+          modelIdx = 4;
+        } else {
+          nodes = addNodes([tokens[1], tokens[2], tokens[3], tokens[4]]);
+          modelIdx = 5;
+        }
+      }
+      const modelName = tokens[modelIdx] && !tokens[modelIdx].includes('=') ? tokens[modelIdx].toUpperCase() : 'NPN';
+      const extraParams = parseKeyValParams(tokens.slice(modelIdx + 1), params);
+      elements.push({
+        name: upperHead,
+        type: 'Q',
+        nodes,
+        modelName,
+        params: extraParams,
+        line: entry.lineNum,
+        raw: entry.text,
+      });
+      normalizedLines.push(entry.text);
+    } else if (type === 'J') {
+      // Jname nd ng ns model [area] [params...]
+      if (tokens.length < 5) {
+        errors.push({ line: entry.lineNum, message: `${head} 格式：J1 drain gate source model` });
+        continue;
+      }
+      const nodes = addNodes([tokens[1], tokens[2], tokens[3]]);
+      const modelName = tokens[4].toUpperCase();
+      const extraParams = parseKeyValParams(tokens.slice(5), params);
+      elements.push({
+        name: upperHead,
+        type: 'J',
+        nodes,
+        modelName,
+        params: extraParams,
+        line: entry.lineNum,
+        raw: entry.text,
+      });
+      normalizedLines.push(entry.text);
+    } else if (type === 'K') {
+      // Kname L1 L2 coupling
+      if (tokens.length < 4) {
+        errors.push({ line: entry.lineNum, message: `${head} 格式：K1 L1 L2 coupling` });
+        continue;
+      }
+      const k = parseSpiceNumber(tokens[3], params);
+      if (!Number.isFinite(k) || k <= 0 || k > 1) {
+        errors.push({ line: entry.lineNum, message: `${head} 耦合係數必須介於 (0, 1]（收到 ${tokens[3]}）。` });
+        continue;
+      }
+      elements.push({
+        name: upperHead,
+        type: 'K',
+        nodes: [],
+        value: k,
+        modelName: `${tokens[1].toUpperCase()}:${tokens[2].toUpperCase()}`,
+        params: {},
+        line: entry.lineNum,
+        raw: entry.text,
+      });
+      normalizedLines.push(entry.text);
+    } else if (type === 'X') {
+      // Xname n1 [n2 ...] subcktName [PARAMS:] [k=v ...]
+      if (tokens.length < 3) {
+        errors.push({ line: entry.lineNum, message: `${head} 格式：X1 n1 [n2 ...] subcktName [PARAMS: k=v]` });
+        continue;
+      }
+      let endIdx = tokens.length;
+      while (endIdx > 2 && tokens[endIdx - 1].includes('=')) {
+        endIdx--;
+      }
+      if (endIdx > 2 && (tokens[endIdx - 1].toUpperCase() === 'PARAMS:' || tokens[endIdx - 1].toUpperCase() === 'PARAMS')) {
+        endIdx--;
+      }
+      const subcktIdx = endIdx - 1;
+      if (subcktIdx < 2) {
+        errors.push({ line: entry.lineNum, message: `${head} 至少需要 1 個連接節點與子電路名稱。` });
+        continue;
+      }
+      const nodes = addNodes(tokens.slice(1, subcktIdx));
+      const modelName = tokens[subcktIdx].toUpperCase();
+      const extraParams = parseKeyValParams(tokens.slice(subcktIdx + 1), params);
+      elements.push({
+        name: upperHead,
+        type: 'X',
+        nodes,
+        modelName,
+        params: extraParams,
+        line: entry.lineNum,
+        raw: entry.text,
+      });
+      normalizedLines.push(entry.text);
     } else if (type === 'S') {
       // S1 out+ out- ctrl+ ctrl- [MODEL] [RON=... ROFF=... VT=...]
       if (tokens.length < 5) {
@@ -783,7 +1016,30 @@ export function parseNetlist(rawNetlist: string): ParsedNetlist {
         raw: entry.text,
       });
       normalizedLines.push(entry.text);
+    } else if (type === 'W') {
+      // W1 n+ n- Vctrl model
+      if (tokens.length < 5) {
+        errors.push({ line: entry.lineNum, message: `${head} 格式：W1 n+ n- Vctrl model` });
+        continue;
+      }
+      const nodes = addNodes([tokens[1], tokens[2]]);
+      const modelName = tokens[4].toUpperCase();
+      const extraParams = parseKeyValParams(tokens.slice(5), params);
+      elements.push({
+        name: upperHead,
+        type: 'W',
+        nodes,
+        modelName,
+        params: extraParams,
+        line: entry.lineNum,
+        raw: entry.text,
+      });
+      normalizedLines.push(entry.text);
     }
+  }
+
+  if (subcktDepth > 0) {
+    errors.push({ line: 1, message: '.SUBCKT 區塊缺少結尾 .ENDS。' });
   }
 
   normalizedLines.push('.END');

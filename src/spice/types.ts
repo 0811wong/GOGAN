@@ -1,10 +1,29 @@
-export type SpiceElementType = 'R' | 'C' | 'L' | 'V' | 'I' | 'E' | 'G' | 'D' | 'M' | 'S';
+export type SpiceElementType =
+  | 'R'
+  | 'C'
+  | 'L'
+  | 'V'
+  | 'I'
+  | 'E'
+  | 'G'
+  | 'F'
+  | 'H'
+  | 'B'
+  | 'D'
+  | 'M'
+  | 'S'
+  | 'W'
+  | 'Q'
+  | 'J'
+  | 'K'
+  | 'X';
 
 export type WaveformSpec =
   | { type: 'DC'; value: number }
   | { type: 'SIN'; vo: number; va: number; freq: number; td: number; theta: number }
   | { type: 'PULSE'; v1: number; v2: number; td: number; tr: number; tf: number; pw: number; per: number }
-  | { type: 'PWL'; points: Array<{ t: number; v: number }> };
+  | { type: 'PWL'; points: Array<{ t: number; v: number }> }
+  | { type: 'EXP'; params: number[] };
 
 export interface SpiceElement {
   name: string;
@@ -24,7 +43,7 @@ export interface SpiceElement {
 
 export interface SpiceModel {
   name: string;
-  kind: 'D' | 'NMOS' | 'PMOS' | 'SW';
+  kind: 'D' | 'NMOS' | 'PMOS' | 'SW' | 'CSW' | 'NPN' | 'PNP' | 'NJF' | 'PJF' | string;
   params: Record<string, number>;
 }
 

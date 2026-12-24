@@ -8,7 +8,7 @@ import type {
   TranResult,
   WaveformMetrics,
 } from './types.ts';
-import { SPICE_LIMITS } from './parser.ts';
+import { parseSpiceNumber, SPICE_LIMITS } from './parser.ts';
 
 export interface NgspiceRawPlot {
   title: string;
@@ -198,21 +198,216 @@ function computeWaveformMetrics(values: number[]): WaveformMetrics {
   };
 }
 
+const GROUND_ALIAS_RE = /^(gnd|gnd!|vss_gnd)$/i;
+
+function normalizeGroundToken(tok: string): string {
+  return GROUND_ALIAS_RE.test(tok) ? '0' : tok;
+}
+
+function tokenizeCard(line: string): string[] {
+  const tokens: string[] = [];
+  let cur = '';
+  let depthParen = 0;
+  let depthBrace = 0;
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === ';' && depthParen === 0 && depthBrace === 0) {
+      break;
+    }
+    if (ch === '(') depthParen++;
+    else if (ch === ')' && depthParen > 0) depthParen--;
+    else if (ch === '{') depthBrace++;
+    else if (ch === '}' && depthBrace > 0) depthBrace--;
+
+    if (/\s/.test(ch) && depthParen === 0 && depthBrace === 0) {
+      if (cur) {
+        tokens.push(cur);
+        cur = '';
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function normalizeElementCard(
+  line: string,
+  knownModels: Set<string>,
+  params: Record<string, number>,
+): string {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.startsWith('*') || trimmed.startsWith(';')) {
+    return line;
+  }
+
+  // Strip inline comments only outside parens/braces for token analysis while preserving suffix comment
+  let commentSuffix = '';
+  let codePart = trimmed;
+  let dp = 0;
+  let db = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '(') dp++;
+    else if (ch === ')' && dp > 0) dp--;
+    else if (ch === '{') db++;
+    else if (ch === '}' && db > 0) db--;
+    else if (ch === ';' && dp === 0 && db === 0) {
+      codePart = trimmed.slice(0, i).trim();
+      commentSuffix = ' ' + trimmed.slice(i);
+      break;
+    }
+  }
+
+  // Normalize exact case-sensitive numeric MHz suffix (e.g. 1MHz -> 1Meg) so Ngspice doesn't read milliHertz
+  codePart = codePart.replace(/\b(\d+(?:\.\d+)?)MHz\b/g, '$1Meg');
+
+  const tokens = tokenizeCard(codePart);
+  if (tokens.length === 0) return line;
+  const upperHead = tokens[0].toUpperCase();
+
+  // Normalize VSWITCH -> SW and ISWITCH -> CSW on .MODEL cards
+  if (upperHead === '.MODEL' && tokens.length >= 3) {
+    tokens[2] = tokens[2]
+      .replace(/^VSWITCH(?=\s|\(|$)/i, 'SW')
+      .replace(/^ISWITCH(?=\s|\(|$)/i, 'CSW');
+    return tokens.join(' ') + commentSuffix;
+  }
+
+  // Normalize V(gnd) inside .IC / .NODESET directives
+  if (upperHead === '.IC' || upperHead === '.NODESET') {
+    const norm = codePart.replace(/\b([VI])\(\s*(gnd!|vss_gnd|gnd)\s*\)/gi, '$1(0)');
+    return norm + commentSuffix;
+  }
+
+  if (tokens[0].startsWith('.')) {
+    return codePart + commentSuffix;
+  }
+
+  const type = upperHead[0];
+  if (type === 'K') {
+    // Coupled inductors: K1 L1 L2 k — never rewrite inductor names as ground
+    return tokens.join(' ') + commentSuffix;
+  }
+
+  if (['R', 'C', 'L', 'V', 'I', 'D', 'B', 'F', 'H', 'W'].includes(type)) {
+    if (tokens.length >= 3) {
+      tokens[1] = normalizeGroundToken(tokens[1]);
+      tokens[2] = normalizeGroundToken(tokens[2]);
+    }
+    return tokens.join(' ') + commentSuffix;
+  }
+
+  if (['E', 'G', 'S'].includes(type)) {
+    for (let idx = 1; idx <= 4 && idx < tokens.length; idx++) {
+      tokens[idx] = normalizeGroundToken(tokens[idx]);
+    }
+    return tokens.join(' ') + commentSuffix;
+  }
+
+  if (type === 'J') {
+    for (let idx = 1; idx <= 3 && idx < tokens.length; idx++) {
+      tokens[idx] = normalizeGroundToken(tokens[idx]);
+    }
+    return tokens.join(' ') + commentSuffix;
+  }
+
+  if (type === 'Q' && tokens.length >= 5) {
+    tokens[1] = normalizeGroundToken(tokens[1]);
+    tokens[2] = normalizeGroundToken(tokens[2]);
+    tokens[3] = normalizeGroundToken(tokens[3]);
+    if (tokens.length >= 6) {
+      const tok4Upper = tokens[4].toUpperCase();
+      const tok5Upper = tokens[5].toUpperCase();
+      const isThreeNode =
+        knownModels.has(tok4Upper) ||
+        tok4Upper === 'NPN' ||
+        tok4Upper === 'PNP' ||
+        tokens[5].includes('=') ||
+        tok5Upper === 'OFF' ||
+        Number.isFinite(parseSpiceNumber(tokens[5], params));
+      if (!isThreeNode) {
+        tokens[4] = normalizeGroundToken(tokens[4]);
+      }
+    }
+    return tokens.join(' ') + commentSuffix;
+  }
+
+  if (type === 'M' && tokens.length >= 5) {
+    tokens[1] = normalizeGroundToken(tokens[1]);
+    tokens[2] = normalizeGroundToken(tokens[2]);
+    tokens[3] = normalizeGroundToken(tokens[3]);
+    const tok4Upper = tokens[4].toUpperCase();
+    const isThreeTerminal =
+      knownModels.has(tok4Upper) ||
+      tok4Upper === 'NMOS' ||
+      tok4Upper === 'PMOS' ||
+      tok4Upper.includes('=');
+    if (isThreeTerminal) {
+      // Expand 3-terminal shorthand M1 d g s MODEL -> 4-terminal M1 d g s s MODEL
+      tokens.splice(4, 0, tokens[3]);
+    } else {
+      tokens[4] = normalizeGroundToken(tokens[4]);
+    }
+    return tokens.join(' ') + commentSuffix;
+  }
+
+  if (type === 'X' && tokens.length >= 3) {
+    let endIdx = tokens.length;
+    while (endIdx > 2 && tokens[endIdx - 1].includes('=')) {
+      endIdx--;
+    }
+    if (endIdx > 2 && (tokens[endIdx - 1].toUpperCase() === 'PARAMS:' || tokens[endIdx - 1].toUpperCase() === 'PARAMS')) {
+      endIdx--;
+    }
+    const subcktIdx = endIdx - 1;
+    for (let idx = 1; idx < subcktIdx; idx++) {
+      tokens[idx] = normalizeGroundToken(tokens[idx]);
+    }
+    return tokens.join(' ') + commentSuffix;
+  }
+
+  return codePart + commentSuffix;
+}
+
 /**
  * Prepares a safe Ngspice-46 batch netlist:
- * - Ensures title line exists
+ * - Joins `+` continuation lines and ensures title line exists
+ * - Normalizes convenience syntax (GND -> 0, 3-terminal M -> 4-terminal, VSWITCH/ISWITCH, MHz -> Meg)
  * - Injects `.option filetype=ascii` so raw waveforms are written cleanly to /out.raw
- * - Strips `.control` / `.endc` / `.shell` / `.include` / `.lib` blocks for sandbox security
+ * - Strips `.control` / `.endc` / `.shell` / `.include` / `.lib` blocks for sandbox security (preserving `.ends`)
  * - Ensures `.op` is present if no analysis directive is specified
  */
 function buildSafeNgspiceNetlist(rawNetlist: string, parsed: ParsedNetlist): string {
-  const lines = rawNetlist.replace(/\r\n/g, '\n').split('\n');
-  const filtered: string[] = [];
+  const rawLines = rawNetlist.replace(/\r\n/g, '\n').split('\n');
+  const joined: Array<{ text: string; isCommentOrTitle: boolean }> = [];
   let inControl = false;
+  let firstNonEmptySeen = false;
+  let lastCardIdx = -1;
 
-  for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i].trim();
+  for (let i = 0; i < rawLines.length; i++) {
+    const raw = rawLines[i];
+    const trimmed = raw.trim();
     const lower = trimmed.toLowerCase();
+
+    if (!trimmed) continue;
+
+    if (!firstNonEmptySeen) {
+      firstNonEmptySeen = true;
+      if (trimmed.startsWith('*')) {
+        joined.push({ text: raw, isCommentOrTitle: true });
+        continue;
+      }
+      const firstToks = tokenizeCard(trimmed);
+      const lead = trimmed[0].toUpperCase();
+      const looksLikeElement = 'RCLVIEGFHBDMSWQJKX'.includes(lead) && firstToks.length >= 3;
+      if (!trimmed.startsWith('.') && !looksLikeElement) {
+        joined.push({ text: `* ${trimmed}`, isCommentOrTitle: true });
+        continue;
+      }
+    }
 
     // Block interactive/filesystem directives that could escape MEMFS or stall batch execution
     if (lower.startsWith('.control')) {
@@ -224,30 +419,59 @@ function buildSafeNgspiceNetlist(rawNetlist: string, parsed: ParsedNetlist): str
       continue;
     }
     if (inControl) continue;
+
+    if (trimmed.startsWith('*') || trimmed.startsWith(';')) {
+      joined.push({ text: raw, isCommentOrTitle: true });
+      continue;
+    }
+
+    if (trimmed.startsWith('+') && lastCardIdx >= 0) {
+      joined[lastCardIdx].text += ' ' + trimmed.slice(1).trim();
+      continue;
+    }
+
     if (
-      lower.startsWith('.include') ||
-      lower.startsWith('.lib') ||
-      lower.startsWith('.csparam') ||
-      lower.startsWith('.end')
+      /^\.include(\s|$)/i.test(trimmed) ||
+      /^\.lib(\s|$)/i.test(trimmed) ||
+      /^\.csparam(\s|$)/i.test(trimmed) ||
+      /^\.end(\s|$)/i.test(trimmed)
     ) {
       continue;
     }
     // Strip existing filetype options so we always control ASCII output
-    if (lower.startsWith('.option') && lower.includes('filetype')) {
+    if (/^\.options?(\s|$)/i.test(trimmed) && lower.includes('filetype')) {
       continue;
     }
-    filtered.push(lines[i]);
+
+    lastCardIdx = joined.length;
+    joined.push({ text: trimmed, isCommentOrTitle: false });
   }
 
+  // Gather known model names including any defined inside .SUBCKT blocks
+  const knownModels = new Set<string>(Object.keys(parsed.models).map((m) => m.toUpperCase()));
+  for (const entry of joined) {
+    if (entry.isCommentOrTitle) continue;
+    const toks = tokenizeCard(entry.text);
+    if (toks.length >= 3 && toks[0].toUpperCase() === '.MODEL') {
+      knownModels.add(toks[1].toUpperCase());
+    }
+  }
+
+  const normalized = joined.map((entry) =>
+    entry.isCommentOrTitle
+      ? entry.text
+      : normalizeElementCard(entry.text, knownModels, parsed.params),
+  );
+
   // Ensure line 1 is a title line
-  const firstNonEmpty = filtered.find((l) => l.trim().length > 0)?.trim() ?? '';
-  const hasTitle = firstNonEmpty.startsWith('*') || !firstNonEmpty;
+  const firstLine = normalized.find((l) => l.trim().length > 0)?.trim() ?? '';
+  const hasTitle = firstLine.startsWith('*') || !firstLine;
 
   const out: string[] = [];
   if (!hasTitle) {
     out.push(`* ${parsed.title}`);
   }
-  out.push(...filtered);
+  out.push(...normalized);
   out.push('.option filetype=ascii');
   if (parsed.analyses.length === 0) {
     out.push('.op');

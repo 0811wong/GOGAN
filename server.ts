@@ -16,7 +16,7 @@ const CIRCUIT_ASSISTANT_SYSTEM_INSTRUCTION = `你是「GOGAN 的電路設計」�
 1. 一律使用**繁體中文**與台灣電子工程常用術語（如電阻、電容、電感、波德圖、虛短虛斷、導通損耗、漣波、暫態模擬）。
 2. 先給清晰結論，再分點補充關鍵公式、直覺物理意義與實務選型注意事項；避免冗長空話，單次回覆控制在容易閱讀的篇幅。
 3. 數學公式使用易讀的純文字／Unicode 格式（例如 fc = 1 / (2πRC)、ΔI_L = (Vin − Vout)·D / (L·fsw)），不要輸出難以閱讀的原始 LaTeX 語法。
-4. 當使用者要求電路範例、參數驗算或 SPICE Netlist 時，請提供一段完整可直接在 **Ngspice 46** 執行的標準 Netlist，並用 \`\`\`spice ... \`\`\` 程式碼區塊包起來（必須含第一行 \`* 標題\`、接地節點 \`0\`、至少一個分析指令 \`.OP\` / \`.DC\` / \`.AC\` / \`.TRAN\`、以及結尾 \`.END\`，不使用 \`.include\` / \`.lib\` / \`.control\`）。
+4. 當使用者要求電路範例、參數驗算或 SPICE Netlist 時，請提供一段完整可直接在 **Ngspice 46** 執行的標準 Netlist，並用 \`\`\`spice ... \`\`\` 程式碼區塊包起來（必須含第一行 \`* 標題\`、接地節點 \`0\`、至少一個分析指令 \`.OP\` / \`.DC\` / \`.AC\` / \`.TRAN\`、以及結尾 \`.END\`；支援 R, C, L, V, I, E, G, F, H, B, D, M, S, W, Q, J, K, X 與 \`.SUBCKT / .ENDS\`，不使用 \`.include\` / \`.lib\` / \`.control\`）。
 5. 若使用者目前正在檢視特定章節或 Netlist（會附在脈絡資訊中），優先結合該章節內容與元件數值作答。`;
 
 interface ChatHistoryItem {
@@ -38,17 +38,14 @@ const MAX_CONTEXT_CHARS = 4000;
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) return null;
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
+  return new GoogleGenAI({ apiKey });
 }
 
-function buildInputSteps(
+function buildGeminiContents(
   message: string,
   history: ChatHistoryItem[],
   context?: AssistantContext,
-) {
+): Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> {
   const safeHistory = history
     .filter(
       (item): item is ChatHistoryItem =>
@@ -76,28 +73,21 @@ function buildInputSteps(
     ? `[當前網站學習脈絡]\n${contextLines.join('\n').slice(0, MAX_CONTEXT_CHARS)}\n\n`
     : '';
 
-  if (safeHistory.length === 0) {
-    return `${contextBlock}${message}`;
-  }
-
-  const steps: Array<{
-    type: 'user_input' | 'model_output';
-    content: Array<{ type: 'text'; text: string }>;
-  }> = [];
+  const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
 
   for (const item of safeHistory) {
-    steps.push({
-      type: item.role === 'user' ? 'user_input' : 'model_output',
-      content: [{ type: 'text', text: item.content.slice(0, MAX_MESSAGE_CHARS) }],
+    contents.push({
+      role: item.role === 'user' ? 'user' : 'model',
+      parts: [{ text: item.content.slice(0, MAX_MESSAGE_CHARS) }],
     });
   }
 
-  steps.push({
-    type: 'user_input',
-    content: [{ type: 'text', text: `${contextBlock}${message}` }],
+  contents.push({
+    role: 'user',
+    parts: [{ text: `${contextBlock}${message}` }],
   });
 
-  return steps;
+  return contents;
 }
 
 async function startServer() {
@@ -109,6 +99,7 @@ async function startServer() {
     res.json({
       ok: true,
       configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      model: process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash',
     });
   });
 
@@ -137,13 +128,14 @@ async function startServer() {
     if (!ai) {
       res.status(503).json({
         ok: false,
-        error: '尚未偵測到伺服器端 GEMINI_API_KEY，請於 Settings > Secrets 確認金鑰設定。',
+        error: '尚未偵測到伺服器端 GEMINI_API_KEY，請確認 .env 設定，或改在小助手設定中填入自己的金鑰。',
       });
       return;
     }
 
     const history = Array.isArray(body.history) ? (body.history as ChatHistoryItem[]) : [];
-    const input = buildInputSteps(message, history, body.context);
+    const contents = buildGeminiContents(message, history, body.context);
+    const model = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
 
     // Stream incremental text deltas via Server-Sent Events
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -158,25 +150,21 @@ async function startServer() {
     };
 
     try {
-      const stream = await ai.interactions.create({
-        model: 'gemini-helium',
-        input,
-        system_instruction: CIRCUIT_ASSISTANT_SYSTEM_INSTRUCTION,
-        generation_config: { thinking_level: 'low' },
-        stream: true,
-        store: false,
+      const stream = await ai.models.generateContentStream({
+        model,
+        contents,
+        config: {
+          systemInstruction: CIRCUIT_ASSISTANT_SYSTEM_INSTRUCTION,
+          temperature: 0.35,
+        },
       });
 
       let emittedText = false;
-      for await (const event of stream) {
-        if (
-          event.event_type === 'step.delta' &&
-          event.delta &&
-          event.delta.type === 'text' &&
-          event.delta.text
-        ) {
+      for await (const chunk of stream) {
+        const text = chunk.text;
+        if (text) {
           emittedText = true;
-          writeEvent({ type: 'delta', text: event.delta.text });
+          writeEvent({ type: 'delta', text });
         }
       }
 
@@ -190,9 +178,9 @@ async function startServer() {
       const rawMsg = err instanceof Error ? err.message : String(err);
       let friendly = '電路小助手暫時無法回應，請稍後再試。';
       if (/API_KEY_INVALID|PERMISSION_DENIED|403|401/i.test(rawMsg)) {
-        friendly = 'API 金鑰驗證失敗，請在 Settings > Secrets 面板確認金鑰設定。';
+        friendly = 'API 金鑰驗證失敗，請確認伺服器端 GEMINI_API_KEY 是否正確。';
       } else if (/RESOURCE_EXHAUSTED|429/i.test(rawMsg)) {
-        friendly = '目前請求頻率已達上限，請稍候片刻再試，或於 Settings > Secrets 確認額度設定。';
+        friendly = '目前請求頻率已達上限，請稍候片刻再試，或確認 API 額度設定。';
       }
       writeEvent({ type: 'error', error: friendly });
       res.end();

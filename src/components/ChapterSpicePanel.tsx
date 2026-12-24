@@ -9,7 +9,7 @@ interface ChapterSpicePanelProps {
   chapterId: string;
   params: Record<string, unknown>;
   highlightFreqHz?: number;
-  onOpenInLab: (netlist: string, title: string) => void;
+  onOpenInLab: (netlist: string, title: string, preferredChannels?: string[]) => void;
 }
 
 export const ChapterSpicePanel: React.FC<ChapterSpicePanelProps> = ({
@@ -146,7 +146,15 @@ export const ChapterSpicePanel: React.FC<ChapterSpicePanelProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => onOpenInLab(netlist, title)}
+            onClick={() =>
+              onOpenInLab(
+                netlist,
+                title,
+                activeChart === 'TRAN'
+                  ? preferredChannels
+                  : probeNodes.slice(0, 2).map((n) => `V(${n})`),
+              )
+            }
             disabled={!netlist}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs font-medium text-[var(--ink-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50 whitespace-nowrap"
           >
