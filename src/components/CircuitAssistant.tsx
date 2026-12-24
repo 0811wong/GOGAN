@@ -473,23 +473,29 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
     if (!open) return;
     if (!probedRef.current) {
       probedRef.current = true;
-      void (async () => {
-        try {
-          const resp = await fetch('./api/assistant/health', {
-            method: 'GET',
-            headers: { Accept: 'application/json' },
-          });
-          const ct = resp.headers.get('content-type') || '';
-          if (resp.ok && ct.includes('application/json')) {
-            const data = (await resp.json()) as { configured?: boolean };
-            setServerReady(Boolean(data?.configured));
-          } else {
+      const isStaticGithubPages =
+        typeof window !== 'undefined' && /\.github\.io$/i.test(window.location.hostname);
+      if (isStaticGithubPages) {
+        setServerReady(false);
+      } else {
+        void (async () => {
+          try {
+            const resp = await fetch('./api/assistant/health', {
+              method: 'GET',
+              headers: { Accept: 'application/json' },
+            });
+            const ct = resp.headers.get('content-type') || '';
+            if (resp.ok && ct.includes('application/json')) {
+              const data = (await resp.json()) as { configured?: boolean };
+              setServerReady(Boolean(data?.configured));
+            } else {
+              setServerReady(false);
+            }
+          } catch {
             setServerReady(false);
           }
-        } catch {
-          setServerReady(false);
-        }
-      })();
+        })();
+      }
     }
     setTimeout(() => inputRef.current?.focus(), 60);
   }, [open]);

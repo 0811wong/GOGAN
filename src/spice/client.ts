@@ -189,7 +189,6 @@ class BrowserSpiceClient {
     const id = this.nextId++;
     return new Promise<SpiceSimulationResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.pending.delete(id);
         this.resetWorker(new Error('Ngspice WASM 模擬逾時（超過 15 秒），已自動重啟 Worker 沙盒。'));
       }, WORKER_TIMEOUT_MS);
 
