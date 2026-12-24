@@ -68,6 +68,49 @@ function normalizeAndMigrateModel(raw: string): string {
   return LEGACY_MODEL_MIGRATIONS[cleaned.toLowerCase()] ?? cleaned;
 }
 
+const FREE_FALLBACK_MODELS = [
+  'gemini-helium',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
+] as const;
+
+function isTransientOverloadError(rawMsg: string): boolean {
+  return /\b503\b|UNAVAILABLE|high demand|overloaded|temporarily unavailable|try again later/i.test(
+    rawMsg,
+  );
+}
+
+function getFallbackChain(primaryModel: string): string[] {
+  const seen = new Set<string>([primaryModel.toLowerCase()]);
+  const chain: string[] = [primaryModel];
+  for (const candidate of FREE_FALLBACK_MODELS) {
+    const key = candidate.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      chain.push(candidate);
+    }
+  }
+  return chain;
+}
+
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 const CIRCUIT_ASSISTANT_SYSTEM_INSTRUCTION = `你是「GOGAN 的電路設計」專屬的電子電路與 SPICE 模擬助教，專門協助使用者解決類比電路、電源轉換（Buck / LDO）、運算放大器（OPA）、功率半導體（MOSFET / BMS）、戴維寧等效、RC 濾波器與 Ngspice 電路模擬問題。
 
 回覆規範：
@@ -368,6 +411,7 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
   const [input, setInput] = useState('');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [streaming, setStreaming] = useState(false);
+  const [statusHint, setStatusHint] = useState<string>('');
 
   // BYOK & dual-track backend detection
   const [apiKey, setApiKey] = useState<string>(() => readStorage(API_KEY_STORAGE));
@@ -613,6 +657,7 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
       { id: assistantId, role: 'assistant', content: '' },
     ]);
     if (!rawText) setInput('');
+    setStatusHint('');
     setStreaming(true);
 
     const controller = new AbortController();
@@ -642,33 +687,111 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
         // Case A: Pure-frontend BYOK streaming via official @google/genai Interactions API
         const { GoogleGenAI } = await import('@google/genai');
         const ai = new GoogleGenAI({ apiKey });
-        const stream = await ai.interactions.create(
-          {
-            model: targetModel,
-            input: buildInteractionInput(question, historySnapshot, context),
-            system_instruction: CIRCUIT_ASSISTANT_SYSTEM_INSTRUCTION,
-            generation_config: { thinking_level: 'low' },
-            stream: true,
-            store: false,
-          },
-          {
-            fetch_options: { signal: controller.signal },
-          },
-        );
+        const interactionInput = buildInteractionInput(question, historySnapshot, context);
+        const candidates = getFallbackChain(targetModel);
 
         let emitted = false;
-        for await (const event of stream) {
-          if (
-            event.event_type === 'step.delta' &&
-            event.delta &&
-            event.delta.type === 'text' &&
-            event.delta.text
-          ) {
-            emitted = true;
-            appendDelta(event.delta.text);
+        let usedModel = targetModel;
+        let primaryOverloadErr: unknown = null;
+        let lastErr: unknown = null;
+
+        for (let idx = 0; idx < candidates.length && !emitted; idx++) {
+          const currentModel = candidates[idx];
+          const maxAttempts = idx === 0 ? 2 : 1;
+
+          if (idx > 0) {
+            setStatusHint(`${targetModel} 高負載，切換備援模型 ${currentModel} 中...`);
+          }
+
+          let moveToNextModel = false;
+          for (let attempt = 0; attempt < maxAttempts && !emitted; attempt++) {
+            lastErr = null;
+            try {
+              const stream = await ai.interactions.create(
+                {
+                  model: currentModel,
+                  input: interactionInput,
+                  system_instruction: CIRCUIT_ASSISTANT_SYSTEM_INSTRUCTION,
+                  generation_config: { thinking_level: 'low' },
+                  stream: true,
+                  store: false,
+                },
+                {
+                  fetch_options: { signal: controller.signal },
+                },
+              );
+
+              for await (const event of stream) {
+                if (
+                  event.event_type === 'step.delta' &&
+                  event.delta &&
+                  event.delta.type === 'text' &&
+                  event.delta.text
+                ) {
+                  emitted = true;
+                  usedModel = currentModel;
+                  appendDelta(event.delta.text);
+                }
+              }
+              break;
+            } catch (attemptErr: unknown) {
+              const attemptErrName = (attemptErr as { name?: string })?.name || '';
+              if (
+                controller.signal.aborted ||
+                attemptErrName === 'AbortError' ||
+                attemptErrName === 'APIUserAbortError'
+              ) {
+                throw attemptErr;
+              }
+              if (emitted) {
+                throw attemptErr;
+              }
+
+              const attemptMsg =
+                attemptErr instanceof Error ? attemptErr.message : String(attemptErr);
+              const overloaded = isTransientOverloadError(attemptMsg);
+
+              if (idx === 0) {
+                if (!overloaded) {
+                  throw attemptErr;
+                }
+                primaryOverloadErr = attemptErr;
+                lastErr = attemptErr;
+                if (attempt === 0) {
+                  setStatusHint(`${currentModel} 暫時高負載（503），自動重試中...`);
+                  await sleepWithAbort(1200, controller.signal);
+                  continue;
+                }
+                moveToNextModel = true;
+                break;
+              }
+
+              if (
+                overloaded ||
+                /not found|404|not supported|deprecated|PERMISSION_DENIED|403|INVALID_ARGUMENT|400/i.test(
+                  attemptMsg,
+                )
+              ) {
+                lastErr = primaryOverloadErr ?? attemptErr;
+                moveToNextModel = true;
+                break;
+              }
+
+              throw attemptErr;
+            }
+          }
+
+          if (!moveToNextModel) {
+            break;
           }
         }
-        if (!emitted) {
+
+        if (!emitted && lastErr !== null) {
+          throw primaryOverloadErr ?? lastErr;
+        }
+        if (emitted && usedModel !== targetModel) {
+          onNotify(`${targetModel} 暫時高負載，本次已自動改由 ${usedModel} 回覆`);
+        } else if (!emitted) {
           setAssistantError('小助手未回傳文字內容，請確認模型或稍後再試。');
         }
       } else {
@@ -721,9 +844,15 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
               type?: string;
               text?: string;
               error?: string;
+              message?: string;
+              model?: string;
             };
             if (payload.type === 'delta' && payload.text) {
               appendDelta(payload.text);
+            } else if (payload.type === 'status' && payload.message) {
+              setStatusHint(payload.message);
+            } else if (payload.type === 'fallback' && payload.model) {
+              onNotify(`${targetModel} 暫時高負載，本次已自動改由 ${payload.model} 回覆`);
             } else if (payload.type === 'error' && payload.error) {
               setAssistantError(payload.error);
             }
@@ -779,6 +908,10 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
           setAssistantError(
             '目前 API 請求頻率或額度已達上限，請稍候再試，或於設定切換為 gemini-3.5-flash-lite。',
           );
+        } else if (isTransientOverloadError(rawMsg)) {
+          setAssistantError(
+            `模型「${targetModel}」與備援模型目前皆因 Google 伺服器高負載暫時無法回應（HTTP 503）。請稍候片刻再試，或點擊上方鑰匙圖示手動切換其他模型。`,
+          );
         } else {
           setAssistantError(
             rawMsg
@@ -789,6 +922,7 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
       }
     } finally {
       abortRef.current = null;
+      setStatusHint('');
       setStreaming(false);
     }
   };
@@ -1084,7 +1218,7 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
                     ) : (
                       <span className="inline-flex items-center gap-1.5 text-xs text-[var(--ink-muted)]">
                         <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent)]" />
-                        思考推導中...
+                        {statusHint || '思考推導中...'}
                       </span>
                     )}
                   </div>

@@ -51,6 +51,36 @@ function normalizeAndMigrateModel(raw?: string): string {
   return LEGACY_MODEL_MIGRATIONS[cleaned.toLowerCase()] ?? cleaned;
 }
 
+const FREE_FALLBACK_MODELS = [
+  'gemini-helium',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
+] as const;
+
+function isTransientOverloadError(rawMsg: string): boolean {
+  return /\b503\b|UNAVAILABLE|high demand|overloaded|temporarily unavailable|try again later/i.test(
+    rawMsg,
+  );
+}
+
+function getFallbackChain(primaryModel: string): string[] {
+  const seen = new Set<string>([primaryModel.toLowerCase()]);
+  const chain: string[] = [primaryModel];
+  for (const candidate of FREE_FALLBACK_MODELS) {
+    const key = candidate.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      chain.push(candidate);
+    }
+  }
+  return chain;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) return null;
@@ -171,42 +201,133 @@ async function startServer() {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
-    const writeEvent = (payload: Record<string, unknown>) => {
+    let clientClosed = false;
+    res.on('close', () => {
       if (!res.writableEnded) {
+        clientClosed = true;
+      }
+    });
+
+    const writeEvent = (payload: Record<string, unknown>) => {
+      if (!res.writableEnded && !clientClosed) {
         res.write(`data: ${JSON.stringify(payload)}\n\n`);
       }
     };
 
     try {
-      const stream = await ai.interactions.create({
-        model,
-        input,
-        system_instruction: CIRCUIT_ASSISTANT_SYSTEM_INSTRUCTION,
-        generation_config: { thinking_level: 'low' },
-        stream: true,
-        store: false,
-      });
-
+      const candidates = getFallbackChain(model);
       let emittedText = false;
-      for await (const event of stream) {
-        if (
-          event.event_type === 'step.delta' &&
-          event.delta &&
-          event.delta.type === 'text' &&
-          event.delta.text
-        ) {
-          emittedText = true;
-          writeEvent({ type: 'delta', text: event.delta.text });
+      let usedModel = model;
+      let primaryOverloadErr: unknown = null;
+      let lastErr: unknown = null;
+
+      for (let idx = 0; idx < candidates.length && !emittedText && !clientClosed; idx++) {
+        const currentModel = candidates[idx];
+        const maxAttempts = idx === 0 ? 2 : 1;
+
+        if (idx > 0) {
+          writeEvent({
+            type: 'status',
+            message: `${model} 高負載，切換備援模型 ${currentModel} 中...`,
+          });
         }
+
+        let moveToNextModel = false;
+        for (let attempt = 0; attempt < maxAttempts && !emittedText && !clientClosed; attempt++) {
+          lastErr = null;
+          try {
+            const stream = await ai.interactions.create({
+              model: currentModel,
+              input,
+              system_instruction: CIRCUIT_ASSISTANT_SYSTEM_INSTRUCTION,
+              generation_config: { thinking_level: 'low' },
+              stream: true,
+              store: false,
+            });
+
+            for await (const event of stream) {
+              if (clientClosed) break;
+              if (
+                event.event_type === 'step.delta' &&
+                event.delta &&
+                event.delta.type === 'text' &&
+                event.delta.text
+              ) {
+                emittedText = true;
+                usedModel = currentModel;
+                writeEvent({ type: 'delta', text: event.delta.text });
+              }
+            }
+            break;
+          } catch (attemptErr: unknown) {
+            if (clientClosed || emittedText) {
+              throw attemptErr;
+            }
+            const attemptMsg =
+              attemptErr instanceof Error ? attemptErr.message : String(attemptErr);
+            const overloaded = isTransientOverloadError(attemptMsg);
+
+            if (idx === 0) {
+              if (!overloaded) {
+                throw attemptErr;
+              }
+              primaryOverloadErr = attemptErr;
+              lastErr = attemptErr;
+              if (attempt === 0) {
+                writeEvent({
+                  type: 'status',
+                  message: `${currentModel} 暫時高負載（503），自動重試中...`,
+                });
+                await sleep(1200);
+                continue;
+              }
+              moveToNextModel = true;
+              break;
+            }
+
+            if (
+              overloaded ||
+              /not found|404|not supported|deprecated|PERMISSION_DENIED|403|INVALID_ARGUMENT|400/i.test(
+                attemptMsg,
+              )
+            ) {
+              lastErr = primaryOverloadErr ?? attemptErr;
+              moveToNextModel = true;
+              break;
+            }
+
+            throw attemptErr;
+          }
+        }
+
+        if (!moveToNextModel) {
+          break;
+        }
+      }
+
+      if (clientClosed) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+
+      if (!emittedText && lastErr !== null) {
+        throw primaryOverloadErr ?? lastErr;
       }
 
       if (!emittedText) {
         writeEvent({ type: 'error', error: '小助手未回傳文字內容，請稍後再試。' });
       } else {
+        if (usedModel !== model) {
+          writeEvent({ type: 'fallback', model: usedModel });
+        }
         writeEvent({ type: 'done' });
       }
       res.end();
     } catch (err: unknown) {
+      if (clientClosed) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
       const rawMsg = err instanceof Error ? err.message : String(err);
       let friendly = '電路小助手暫時無法回應，請稍後再試。';
       if (/API_KEY_INVALID|API key not valid|UNAUTHENTICATED|401/i.test(rawMsg)) {
@@ -217,6 +338,8 @@ async function startServer() {
         friendly = `此模型（${model}）可能需要付費級 API Key 或無存取權限（${rawMsg}）。建議改設 gemini-3.8-flash 或 gemini-helium。`;
       } else if (/RESOURCE_EXHAUSTED|429/i.test(rawMsg)) {
         friendly = '目前請求頻率已達上限，請稍候片刻再試，或確認 API 額度設定。';
+      } else if (isTransientOverloadError(rawMsg)) {
+        friendly = `模型「${model}」與備援模型目前因 Google 伺服器高負載暫時無法回應（HTTP 503），請稍候片刻再試，或於設定中手動切換其他模型。`;
       }
       writeEvent({ type: 'error', error: friendly });
       res.end();
