@@ -9,6 +9,7 @@ import {
   KeyRound,
   MessageSquare,
   Play,
+  RefreshCw,
   RotateCcw,
   Send,
   Square,
@@ -39,13 +40,33 @@ interface ChatMessage {
 
 const API_KEY_STORAGE = 'gogan_gemini_api_key_v1';
 const MODEL_STORAGE = 'gogan_gemini_model_v1';
-const DEFAULT_MODEL = 'gemini-2.5-flash';
+const DEFAULT_MODEL = 'gemini-3.8-flash';
+const CUSTOM_MODEL_SENTINEL = '__custom__';
 
 const MODEL_OPTIONS = [
-  { id: 'gemini-2.5-flash', label: 'gemini-2.5-flash（推薦・快速）' },
-  { id: 'gemini-2.5-pro', label: 'gemini-2.5-pro（進階推導）' },
-  { id: 'gemini-2.5-flash-lite', label: 'gemini-2.5-flash-lite（輕量省額度）' },
+  { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash（推薦・工程高推理・免費可用）' },
+  { id: 'gemini-helium', label: 'gemini-helium（最新 Gemini 4 主力・高速免費可用）' },
+  { id: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite（極速輕量・省額度免費可用）' },
+  { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen（Gemini 4 通用推理・免費可用）' },
+  { id: 'gemini-3.6-flash', label: 'gemini-3.6-flash（穩定版通用模型・免費可用）' },
+  { id: 'gemini-4-neon', label: 'gemini-4-neon（進階工程深度推理・需付費金鑰）' },
+  { id: 'gemini-4-carbon', label: 'gemini-4-carbon（旗艦最高深度推理・需付費金鑰）' },
 ] as const;
+
+const LEGACY_MODEL_MIGRATIONS: Record<string, string> = {
+  'gemini-2.5-pro': 'gemini-3.8-flash',
+  'gemini-2.5-flash': 'gemini-3.8-flash',
+  'gemini-2.5-flash-lite': 'gemini-3.5-flash-lite',
+  'gemini-4-argon': 'gemini-4-carbon',
+  'gemini-3.1-flash-lite': 'gemini-3.5-flash-lite',
+  'gemini-3.7-flash': 'gemini-3.8-flash',
+};
+
+function normalizeAndMigrateModel(raw: string): string {
+  const cleaned = raw.trim().replace(/^models\//i, '');
+  if (!cleaned) return DEFAULT_MODEL;
+  return LEGACY_MODEL_MIGRATIONS[cleaned.toLowerCase()] ?? cleaned;
+}
 
 const CIRCUIT_ASSISTANT_SYSTEM_INSTRUCTION = `你是「GOGAN 的電路設計」專屬的電子電路與 SPICE 模擬助教，專門協助使用者解決類比電路、電源轉換（Buck / LDO）、運算放大器（OPA）、功率半導體（MOSFET / BMS）、戴維寧等效、RC 濾波器與 Ngspice 電路模擬問題。
 
@@ -73,7 +94,7 @@ function writeStorage(key: string, value: string): void {
   }
 }
 
-function buildGeminiContents(
+function buildInteractionInput(
   question: string,
   history: Array<{ role: 'user' | 'assistant'; content: string }>,
   context: AssistantContextInfo,
@@ -95,17 +116,25 @@ function buildGeminiContents(
       ? `[當前網站學習脈絡]\n${contextLines.join('\n').slice(0, 4000)}\n\n`
       : '';
 
-  const contents = history.slice(-10).map((m) => ({
-    role: m.role === 'user' ? 'user' : 'model',
-    parts: [{ text: m.content.slice(0, 3000) }],
+  const safeHistory = history.slice(-10);
+  if (safeHistory.length === 0) {
+    return `${contextBlock}${question}`;
+  }
+
+  const steps: Array<{
+    type: 'user_input' | 'model_output';
+    content: Array<{ type: 'text'; text: string }>;
+  }> = safeHistory.map((m) => ({
+    type: m.role === 'user' ? 'user_input' : 'model_output',
+    content: [{ type: 'text', text: m.content.slice(0, 3000) }],
   }));
 
-  contents.push({
-    role: 'user',
-    parts: [{ text: `${contextBlock}${question}` }],
+  steps.push({
+    type: 'user_input',
+    content: [{ type: 'text', text: `${contextBlock}${question}` }],
   });
 
-  return contents;
+  return steps;
 }
 
 const STARTER_PROMPTS: Record<string, string[]> = {
@@ -342,10 +371,13 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
 
   // BYOK & dual-track backend detection
   const [apiKey, setApiKey] = useState<string>(() => readStorage(API_KEY_STORAGE));
-  const [model, setModel] = useState<string>(() => {
-    const saved = readStorage(MODEL_STORAGE);
-    return MODEL_OPTIONS.some((o) => o.id === saved) ? saved : DEFAULT_MODEL;
-  });
+  const [model, setModel] = useState<string>(() =>
+    normalizeAndMigrateModel(readStorage(MODEL_STORAGE)),
+  );
+  const [detectedModels, setDetectedModels] = useState<Array<{ id: string; label: string }>>([]);
+  const [detectingModels, setDetectingModels] = useState(false);
+  const [useCustomModel, setUseCustomModel] = useState(false);
+  const [customModelInput, setCustomModelInput] = useState('');
   const [serverReady, setServerReady] = useState<boolean | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [draftKey, setDraftKey] = useState<string>('');
@@ -360,6 +392,32 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
   const autoOpenedSettingsRef = useRef(false);
 
   const starters = STARTER_PROMPTS[context.viewId] || STARTER_PROMPTS.default;
+
+  // Persist migrated legacy model ID (e.g. gemini-2.5-pro -> gemini-3.8-flash) immediately
+  useEffect(() => {
+    const rawSaved = readStorage(MODEL_STORAGE);
+    const migrated = normalizeAndMigrateModel(rawSaved);
+    if (rawSaved && rawSaved !== migrated) {
+      writeStorage(MODEL_STORAGE, migrated);
+      setModel(migrated);
+    }
+  }, []);
+
+  const syncDraftFromCurrent = (targetKey = apiKey, targetModel = model) => {
+    const isKnown =
+      MODEL_OPTIONS.some((o) => o.id === targetModel) ||
+      detectedModels.some((o) => o.id === targetModel);
+    setDraftKey(targetKey);
+    if (isKnown) {
+      setUseCustomModel(false);
+      setDraftModel(targetModel);
+      setCustomModelInput('');
+    } else {
+      setUseCustomModel(true);
+      setDraftModel(CUSTOM_MODEL_SENTINEL);
+      setCustomModelInput(targetModel);
+    }
+  };
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -396,18 +454,17 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
   useEffect(() => {
     if (open && !apiKey && serverReady === false && !autoOpenedSettingsRef.current) {
       autoOpenedSettingsRef.current = true;
-      setDraftKey('');
-      setDraftModel(model);
+      syncDraftFromCurrent('', model);
       setSettingsOpen(true);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, apiKey, serverReady, model]);
 
   const toggleSettings = () => {
     setSettingsOpen((prev) => {
       const next = !prev;
       if (next) {
-        setDraftKey(apiKey);
-        setDraftModel(model);
+        syncDraftFromCurrent(apiKey, model);
         setShowKey(false);
         setTimeout(() => keyInputRef.current?.focus(), 60);
       }
@@ -415,24 +472,91 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
     });
   };
 
+  const handleDetectModels = async () => {
+    const keyToTest = (draftKey.trim() || apiKey).trim();
+    if (!keyToTest) {
+      onNotify('請先貼上 Gemini API Key 再偵測模型');
+      keyInputRef.current?.focus();
+      return;
+    }
+    setDetectingModels(true);
+    try {
+      const resp = await fetch(
+        'https://generativelanguage.googleapis.com/v1beta/models?pageSize=100',
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            'x-goog-api-key': keyToTest,
+          },
+        },
+      );
+      if (!resp.ok) {
+        onNotify(`無法讀取模型清單（HTTP ${resp.status}），請確認 API Key 是否有效`);
+        return;
+      }
+      const data = (await resp.json()) as {
+        models?: Array<{
+          name?: string;
+          displayName?: string;
+          supportedGenerationMethods?: string[];
+        }>;
+      };
+      const presetIds = new Set<string>(MODEL_OPTIONS.map((o) => o.id));
+      const seen = new Set<string>();
+      const extras: Array<{ id: string; label: string }> = [];
+
+      for (const m of data.models || []) {
+        const id = (m.name || '').trim().replace(/^models\//i, '');
+        if (!id || presetIds.has(id) || seen.has(id)) continue;
+        if (
+          /(embedding|tts|imagen|image|lyria|genie|transcribe|live|robotics|decision|aqa|veo|audio|computer-use)/i.test(
+            id,
+          )
+        ) {
+          continue;
+        }
+        if (/^gemini-2\.0/i.test(id) || /^gemini-2\.5-(pro|flash)(-|$)/i.test(id)) {
+          continue;
+        }
+        seen.add(id);
+        const label =
+          m.displayName && m.displayName !== id ? `${id}（${m.displayName}）` : id;
+        extras.push({ id, label });
+      }
+
+      extras.sort((a, b) => a.id.localeCompare(b.id));
+      setDetectedModels(extras);
+      onNotify(
+        extras.length > 0
+          ? `已從金鑰讀取可用模型清單（額外偵測到 ${extras.length} 個）`
+          : '已從金鑰讀取可用模型清單',
+      );
+    } catch {
+      onNotify('無法讀取模型清單，請確認網路連線與 API Key 是否有效');
+    } finally {
+      setDetectingModels(false);
+    }
+  };
+
   const handleSaveSettings = (e: React.FormEvent) => {
     e.preventDefault();
     const cleanedKey = draftKey.trim();
-    const chosenModel = MODEL_OPTIONS.some((o) => o.id === draftModel)
-      ? draftModel
-      : DEFAULT_MODEL;
+    const rawChosen = useCustomModel ? customModelInput : draftModel;
+    const chosenModel = normalizeAndMigrateModel(rawChosen);
     setApiKey(cleanedKey);
     setModel(chosenModel);
     writeStorage(API_KEY_STORAGE, cleanedKey);
     writeStorage(MODEL_STORAGE, chosenModel);
     setSettingsOpen(false);
     setShowKey(false);
-    onNotify(cleanedKey ? '已儲存本機 Gemini API Key 與模型設定' : '已更新模型設定');
+    onNotify(`已儲存設定（模型：${chosenModel}）`);
   };
 
   const handleClearKey = () => {
     setApiKey('');
     setDraftKey('');
+    setDetectedModels([]);
     setShowKey(false);
     writeStorage(API_KEY_STORAGE, '');
     onNotify('已清除本機儲存的 Gemini API Key');
@@ -460,8 +584,7 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
 
     // Case C: Static host with neither local API key nor configured backend
     if (!apiKey && !serverReady) {
-      setDraftKey('');
-      setDraftModel(model);
+      syncDraftFromCurrent('', model);
       setSettingsOpen(true);
       setTimeout(() => keyInputRef.current?.focus(), 60);
       setMessages((prev) => [
@@ -494,6 +617,7 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
 
     const controller = new AbortController();
     abortRef.current = controller;
+    const targetModel = normalizeAndMigrateModel(model);
 
     const appendDelta = (text: string) => {
       setMessages((prev) =>
@@ -515,106 +639,34 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
 
     try {
       if (apiKey) {
-        // Case A: Pure-frontend BYOK direct streaming call to Gemini API
-        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-          model,
-        )}:streamGenerateContent?alt=sse`;
-        const resp = await fetch(endpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': apiKey,
+        // Case A: Pure-frontend BYOK streaming via official @google/genai Interactions API
+        const { GoogleGenAI } = await import('@google/genai');
+        const ai = new GoogleGenAI({ apiKey });
+        const stream = await ai.interactions.create(
+          {
+            model: targetModel,
+            input: buildInteractionInput(question, historySnapshot, context),
+            system_instruction: CIRCUIT_ASSISTANT_SYSTEM_INSTRUCTION,
+            generation_config: { thinking_level: 'low' },
+            stream: true,
+            store: false,
           },
-          signal: controller.signal,
-          body: JSON.stringify({
-            systemInstruction: {
-              parts: [{ text: CIRCUIT_ASSISTANT_SYSTEM_INSTRUCTION }],
-            },
-            contents: buildGeminiContents(question, historySnapshot, context),
-            generationConfig: {
-              temperature: 0.35,
-            },
-          }),
-        });
+          {
+            fetch_options: { signal: controller.signal },
+          },
+        );
 
-        if (!resp.ok) {
-          let rawErr = '';
-          try {
-            const errJson = (await resp.json()) as { error?: { message?: string } };
-            rawErr = errJson?.error?.message || '';
-          } catch {
-            // ignore json parse error
-          }
-          if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
-            setSettingsOpen(true);
-            setDraftKey(apiKey);
-            setDraftModel(model);
-            setAssistantError(
-              'Gemini API 金鑰驗證失敗或權限不足，請檢查上方設定中的 API Key 是否正確。',
-            );
-          } else if (resp.status === 429) {
-            setAssistantError('目前 API 請求頻率或額度已達上限，請稍候再試。');
-          } else {
-            setAssistantError(rawErr ? `Gemini API 錯誤：${rawErr}` : `Gemini API 連線失敗（HTTP ${resp.status}）。`);
-          }
-          return;
-        }
-
-        const reader = resp.body?.getReader();
-        if (!reader) {
-          throw new Error('瀏覽器不支援串流讀取');
-        }
-
-        const decoder = new TextDecoder();
-        let buffer = '';
         let emitted = false;
-
-        const processFrame = (frame: string) => {
-          const dataLines = frame
-            .split('\n')
-            .filter((l) => l.startsWith('data:'))
-            .map((l) => l.slice(5).trim());
-          for (const rawData of dataLines) {
-            if (!rawData || rawData === '[DONE]') continue;
-            try {
-              const payload = JSON.parse(rawData) as {
-                candidates?: Array<{
-                  content?: {
-                    parts?: Array<{ text?: string; thought?: boolean }>;
-                  };
-                }>;
-                error?: { message?: string };
-              };
-              if (payload.error?.message) {
-                setAssistantError(`Gemini API 錯誤：${payload.error.message}`);
-                return;
-              }
-              const parts = payload.candidates?.[0]?.content?.parts || [];
-              for (const part of parts) {
-                if (part.thought !== true && typeof part.text === 'string' && part.text.length > 0) {
-                  emitted = true;
-                  appendDelta(part.text);
-                }
-              }
-            } catch {
-              // ignore malformed chunk
-            }
+        for await (const event of stream) {
+          if (
+            event.event_type === 'step.delta' &&
+            event.delta &&
+            event.delta.type === 'text' &&
+            event.delta.text
+          ) {
+            emitted = true;
+            appendDelta(event.delta.text);
           }
-        };
-
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
-
-          const chunks = buffer.split('\n\n');
-          buffer = chunks.pop() || '';
-          for (const chunk of chunks) {
-            processFrame(chunk);
-          }
-        }
-        if (buffer.trim()) {
-          processFrame(buffer);
         }
         if (!emitted) {
           setAssistantError('小助手未回傳文字內容，請確認模型或稍後再試。');
@@ -628,6 +680,7 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
           body: JSON.stringify({
             message: question,
             history: historySnapshot,
+            model: targetModel,
             context: {
               viewName: context.viewName,
               chapterTitle: context.chapterTitle,
@@ -695,14 +748,44 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
         }
       }
     } catch (err: unknown) {
-      if ((err as { name?: string })?.name === 'AbortError') {
+      const errName = (err as { name?: string })?.name || '';
+      if (controller.signal.aborted || errName === 'AbortError' || errName === 'APIUserAbortError') {
         setMessages((prev) =>
           prev.map((m) =>
             m.id === assistantId && !m.content ? { ...m, content: '（已停止回應）' } : m,
           ),
         );
       } else {
-        setAssistantError('無法連線至 Gemini API 或電路小助手服務，請檢查網路與金鑰設定。');
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        if (/API_KEY_INVALID|API key not valid|UNAUTHENTICATED|401/i.test(rawMsg)) {
+          syncDraftFromCurrent(apiKey, targetModel);
+          setSettingsOpen(true);
+          setAssistantError(
+            'Gemini API 金鑰驗證失敗，請檢查上方設定中的 API Key 是否正確。',
+          );
+        } else if (/no longer available|not found|404|not supported|deprecated/i.test(rawMsg)) {
+          syncDraftFromCurrent(apiKey, targetModel);
+          setSettingsOpen(true);
+          setAssistantError(
+            `模型「${targetModel}」無法使用（${rawMsg}）。請於上方設定改選 gemini-3.8-flash 或 gemini-helium。`,
+          );
+        } else if (/paid|billing|free tier|PERMISSION_DENIED|403/i.test(rawMsg)) {
+          syncDraftFromCurrent(apiKey, targetModel);
+          setSettingsOpen(true);
+          setAssistantError(
+            `此模型（${targetModel}）可能需要付費級 API Key 或無存取權限（${rawMsg}）。建議改選免費可用的 gemini-3.8-flash、gemini-helium 或 gemini-3.5-flash-lite。`,
+          );
+        } else if (/RESOURCE_EXHAUSTED|429/i.test(rawMsg)) {
+          setAssistantError(
+            '目前 API 請求頻率或額度已達上限，請稍候再試，或於設定切換為 gemini-3.5-flash-lite。',
+          );
+        } else {
+          setAssistantError(
+            rawMsg
+              ? `Gemini API 錯誤：${rawMsg}`
+              : '無法連線至 Gemini API 或電路小助手服務，請檢查網路與金鑰設定。',
+          );
+        }
       }
     } finally {
       abortRef.current = null;
@@ -725,7 +808,7 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
   };
 
   const modeBadgeText = apiKey
-    ? '本機金鑰直連'
+    ? `本機直連 · ${model}`
     : serverReady === true
       ? '伺服器已連線'
       : serverReady === false
@@ -766,12 +849,13 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
                 <Bot className="h-4 w-4" />
               </div>
               <div className="min-w-0">
-                <div className="flex items-center gap-1.5">
-                  <span className="truncate text-sm font-bold text-[var(--ink-primary)]">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="shrink-0 text-sm font-bold text-[var(--ink-primary)]">
                     電路設計小助手
                   </span>
                   <span
-                    className={`shrink-0 rounded-full px-1.5 py-0.5 font-mono-num text-[10px] font-semibold ${modeBadgeClass}`}
+                    className={`max-w-[165px] truncate rounded-full px-1.5 py-0.5 font-mono-num text-[10px] font-semibold ${modeBadgeClass}`}
+                    title={modeBadgeText}
                   >
                     {modeBadgeText}
                   </span>
@@ -782,7 +866,7 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center gap-1">
+            <div className="flex shrink-0 items-center gap-1">
               <button
                 type="button"
                 onClick={toggleSettings}
@@ -861,22 +945,69 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
                 <select
-                  value={draftModel}
-                  onChange={(e) => setDraftModel(e.target.value)}
+                  value={useCustomModel ? CUSTOM_MODEL_SENTINEL : draftModel}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val === CUSTOM_MODEL_SENTINEL) {
+                      setUseCustomModel(true);
+                      if (!customModelInput) setCustomModelInput(model);
+                    } else {
+                      setUseCustomModel(false);
+                      setDraftModel(val);
+                    }
+                  }}
                   aria-label="選擇 Gemini 模型"
                   className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono-num text-[11px] text-[var(--ink-primary)] focus:border-[var(--accent)] focus:outline-none"
                 >
-                  {MODEL_OPTIONS.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}
-                    </option>
-                  ))}
+                  <optgroup label="推薦預設模型">
+                    {MODEL_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                  {detectedModels.length > 0 && (
+                    <optgroup label="此金鑰偵測到的其他模型">
+                      {detectedModels.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  <option value={CUSTOM_MODEL_SENTINEL}>自訂模型 ID（手動輸入）...</option>
                 </select>
                 <button
+                  type="button"
+                  onClick={() => void handleDetectModels()}
+                  disabled={detectingModels}
+                  title="偵測此金鑰模型"
+                  aria-label="偵測此金鑰模型"
+                  className="inline-flex shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 text-[var(--ink-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${detectingModels ? 'animate-spin' : ''}`} />
+                </button>
+              </div>
+
+              {useCustomModel && (
+                <div>
+                  <input
+                    type="text"
+                    value={customModelInput}
+                    onChange={(e) => setCustomModelInput(e.target.value)}
+                    placeholder="輸入模型代碼，例如 gemini-3.8-flash 或 gemini-helium"
+                    aria-label="自訂 Gemini 模型 ID"
+                    className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono-num text-[11px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
+                  />
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2">
+                <button
                   type="submit"
-                  className="shrink-0 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
+                  className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
                 >
                   儲存金鑰
                 </button>
@@ -894,7 +1025,7 @@ export const CircuitAssistant: React.FC<CircuitAssistantProps> = ({
               </div>
 
               <p className="text-[10.5px] leading-snug text-[var(--ink-muted)]">
-                金鑰僅保存在此瀏覽器本機 <code>localStorage</code>，直接連線 Google Gemini API，不會上傳至 GitHub Repo 或其他伺服器。
+                已啟用官方 Interactions API。金鑰僅保存在本機 <code>localStorage</code>，直接連線 Google Gemini API，不會上傳至 GitHub Repo。舊版 <code>gemini-2.5-*</code> 會自動遷移至最新模型。
               </p>
             </form>
           )}

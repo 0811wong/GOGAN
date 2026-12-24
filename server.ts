@@ -35,17 +35,33 @@ const MAX_HISTORY_TURNS = 12;
 const MAX_MESSAGE_CHARS = 3000;
 const MAX_CONTEXT_CHARS = 4000;
 
+const DEFAULT_MODEL = 'gemini-3.8-flash';
+const LEGACY_MODEL_MIGRATIONS: Record<string, string> = {
+  'gemini-2.5-pro': 'gemini-3.8-flash',
+  'gemini-2.5-flash': 'gemini-3.8-flash',
+  'gemini-2.5-flash-lite': 'gemini-3.5-flash-lite',
+  'gemini-4-argon': 'gemini-4-carbon',
+  'gemini-3.1-flash-lite': 'gemini-3.5-flash-lite',
+  'gemini-3.7-flash': 'gemini-3.8-flash',
+};
+
+function normalizeAndMigrateModel(raw?: string): string {
+  const cleaned = (raw || '').trim().replace(/^models\//i, '');
+  if (!cleaned) return DEFAULT_MODEL;
+  return LEGACY_MODEL_MIGRATIONS[cleaned.toLowerCase()] ?? cleaned;
+}
+
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) return null;
   return new GoogleGenAI({ apiKey });
 }
 
-function buildGeminiContents(
+function buildInputSteps(
   message: string,
   history: ChatHistoryItem[],
   context?: AssistantContext,
-): Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> {
+) {
   const safeHistory = history
     .filter(
       (item): item is ChatHistoryItem =>
@@ -73,21 +89,28 @@ function buildGeminiContents(
     ? `[當前網站學習脈絡]\n${contextLines.join('\n').slice(0, MAX_CONTEXT_CHARS)}\n\n`
     : '';
 
-  const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+  if (safeHistory.length === 0) {
+    return `${contextBlock}${message}`;
+  }
+
+  const steps: Array<{
+    type: 'user_input' | 'model_output';
+    content: Array<{ type: 'text'; text: string }>;
+  }> = [];
 
   for (const item of safeHistory) {
-    contents.push({
-      role: item.role === 'user' ? 'user' : 'model',
-      parts: [{ text: item.content.slice(0, MAX_MESSAGE_CHARS) }],
+    steps.push({
+      type: item.role === 'user' ? 'user_input' : 'model_output',
+      content: [{ type: 'text', text: item.content.slice(0, MAX_MESSAGE_CHARS) }],
     });
   }
 
-  contents.push({
-    role: 'user',
-    parts: [{ text: `${contextBlock}${message}` }],
+  steps.push({
+    type: 'user_input',
+    content: [{ type: 'text', text: `${contextBlock}${message}` }],
   });
 
-  return contents;
+  return steps;
 }
 
 async function startServer() {
@@ -99,7 +122,7 @@ async function startServer() {
     res.json({
       ok: true,
       configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
-      model: process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash',
+      model: normalizeAndMigrateModel(process.env.GEMINI_MODEL),
     });
   });
 
@@ -108,6 +131,7 @@ async function startServer() {
       message?: unknown;
       history?: unknown;
       context?: AssistantContext;
+      model?: unknown;
     };
 
     if (typeof body?.message !== 'string' || !body.message.trim()) {
@@ -134,8 +158,12 @@ async function startServer() {
     }
 
     const history = Array.isArray(body.history) ? (body.history as ChatHistoryItem[]) : [];
-    const contents = buildGeminiContents(message, history, body.context);
-    const model = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
+    const input = buildInputSteps(message, history, body.context);
+    const requestedModel =
+      typeof body.model === 'string' && /^[a-z0-9._/-]+$/i.test(body.model.trim())
+        ? body.model
+        : process.env.GEMINI_MODEL;
+    const model = normalizeAndMigrateModel(requestedModel);
 
     // Stream incremental text deltas via Server-Sent Events
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -150,21 +178,25 @@ async function startServer() {
     };
 
     try {
-      const stream = await ai.models.generateContentStream({
+      const stream = await ai.interactions.create({
         model,
-        contents,
-        config: {
-          systemInstruction: CIRCUIT_ASSISTANT_SYSTEM_INSTRUCTION,
-          temperature: 0.35,
-        },
+        input,
+        system_instruction: CIRCUIT_ASSISTANT_SYSTEM_INSTRUCTION,
+        generation_config: { thinking_level: 'low' },
+        stream: true,
+        store: false,
       });
 
       let emittedText = false;
-      for await (const chunk of stream) {
-        const text = chunk.text;
-        if (text) {
+      for await (const event of stream) {
+        if (
+          event.event_type === 'step.delta' &&
+          event.delta &&
+          event.delta.type === 'text' &&
+          event.delta.text
+        ) {
           emittedText = true;
-          writeEvent({ type: 'delta', text });
+          writeEvent({ type: 'delta', text: event.delta.text });
         }
       }
 
@@ -177,8 +209,12 @@ async function startServer() {
     } catch (err: unknown) {
       const rawMsg = err instanceof Error ? err.message : String(err);
       let friendly = '電路小助手暫時無法回應，請稍後再試。';
-      if (/API_KEY_INVALID|PERMISSION_DENIED|403|401/i.test(rawMsg)) {
+      if (/API_KEY_INVALID|API key not valid|UNAUTHENTICATED|401/i.test(rawMsg)) {
         friendly = 'API 金鑰驗證失敗，請確認伺服器端 GEMINI_API_KEY 是否正確。';
+      } else if (/no longer available|not found|404|not supported|deprecated/i.test(rawMsg)) {
+        friendly = `模型「${model}」無法使用（${rawMsg}）。建議改設 GEMINI_MODEL=gemini-3.8-flash 或 gemini-helium。`;
+      } else if (/paid|billing|free tier|PERMISSION_DENIED|403/i.test(rawMsg)) {
+        friendly = `此模型（${model}）可能需要付費級 API Key 或無存取權限（${rawMsg}）。建議改設 gemini-3.8-flash 或 gemini-helium。`;
       } else if (/RESOURCE_EXHAUSTED|429/i.test(rawMsg)) {
         friendly = '目前請求頻率已達上限，請稍候片刻再試，或確認 API 額度設定。';
       }
