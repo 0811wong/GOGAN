@@ -65,53 +65,110 @@ export const ChapterMosfet: React.FC<ChapterProps> = ({ onOpenInLab }) => {
             </div>
           </div>
 
-          <svg viewBox="0 0 460 155" className="h-auto w-full" role="img" aria-label="BMS 背對背充電與放電 MOSFET 保護拓撲">
-            <rect x="14" y="46" width="70" height="52" rx="8" fill="var(--bg-subtle)" stroke="var(--ink-primary)" strokeWidth="2" />
-            <text x="49" y="68" textAnchor="middle" fill="var(--ink-primary)" fontSize="11.5" fontWeight="700">PACK−</text>
-            <text x="49" y="85" textAnchor="middle" fill="var(--ink-muted)" fontSize="10">電池端</text>
+          <svg viewBox="0 0 460 185" className="h-auto w-full" role="img" aria-label="BMS 背對背充電與放電 N-MOSFET 保護原理圖">
+            {/* Left & Right terminals */}
+            <rect x="10" y="54" width="62" height="44" rx="8" fill="var(--bg-subtle)" stroke="var(--ink-primary)" strokeWidth="2" />
+            <text x="41" y="73" textAnchor="middle" fill="var(--ink-primary)" fontSize="11" fontWeight="700">PACK−</text>
+            <text x="41" y="88" textAnchor="middle" fill="var(--ink-muted)" fontSize="9.5">電池負端</text>
 
-            <rect x="376" y="46" width="70" height="52" rx="8" fill="var(--bg-subtle)" stroke="var(--ink-primary)" strokeWidth="2" />
-            <text x="411" y="68" textAnchor="middle" fill="var(--ink-primary)" fontSize="11.5" fontWeight="700">B−</text>
-            <text x="411" y="85" textAnchor="middle" fill="var(--ink-muted)" fontSize="10">系統負載</text>
+            <rect x="388" y="54" width="62" height="44" rx="8" fill="var(--bg-subtle)" stroke="var(--ink-primary)" strokeWidth="2" />
+            <text x="419" y="73" textAnchor="middle" fill="var(--ink-primary)" fontSize="11" fontWeight="700">B−</text>
+            <text x="419" y="88" textAnchor="middle" fill="var(--ink-muted)" fontSize="9.5">系統負載</text>
 
-            {/* Wire */}
-            <line x1="84" y1="72" x2="376" y2="72" stroke="var(--ink-primary)" strokeWidth="2" />
+            {/* Main horizontal bus */}
+            <line x1="72" y1="76" x2="106" y2="76" stroke="var(--ink-primary)" strokeWidth="2" />
+            <line x1="194" y1="76" x2="266" y2="76" stroke="var(--ink-primary)" strokeWidth="2" />
+            <line x1="354" y1="76" x2="388" y2="76" stroke="var(--ink-primary)" strokeWidth="2" />
 
-            {/* CHG FET */}
+            {/* Common-drain mid node dot */}
+            <circle cx="230" cy="76" r="3.5" fill="var(--accent)" />
+            <text x="230" y="64" textAnchor="middle" fill="var(--accent)" fontSize="10" fontWeight="700" fontFamily="var(--font-mono)">mid</text>
+
+            {/* CHG N-MOSFET (S left, D right, body diode ->) */}
             <rect
-              x="128"
-              y="34"
-              width="86"
-              height="76"
-              rx="10"
+              x="98"
+              y="26"
+              width="104"
+              height="92"
+              rx="8"
               fill={chgOn ? 'var(--trace-on-soft)' : 'var(--trace-err-soft)'}
               stroke={chgOn ? 'var(--trace-on)' : 'var(--trace-err)'}
-              strokeWidth="2"
+              strokeWidth="1.5"
+              strokeDasharray="4 3"
             />
-            <text x="171" y="57" textAnchor="middle" fill="var(--ink-primary)" fontSize="11.5" fontWeight="700">CHG FET</text>
-            <text x="171" y="76" textAnchor="middle" fill={chgOn ? 'var(--trace-on)' : 'var(--trace-err)'} fontSize="11" fontWeight="700" fontFamily="var(--font-mono)">
-              {chgOn ? 'ON (導通)' : 'OFF (阻斷充電)'}
+            <text x="150" y="18" textAnchor="middle" fill="var(--ink-primary)" fontSize="10.5" fontWeight="700" fontFamily="var(--font-mono)">CHG FET</text>
+            {/* Body diode D_CHG -> */}
+            <line x1="106" y1="76" x2="106" y2="48" stroke="var(--ink-primary)" strokeWidth="1.7" />
+            <line x1="106" y1="48" x2="142" y2="48" stroke="var(--ink-primary)" strokeWidth="1.7" />
+            <polygon points="142,41 142,55 158,48" fill="var(--bg-surface)" stroke="var(--ink-primary)" strokeWidth="1.7" />
+            <line x1="158" y1="41" x2="158" y2="55" stroke="var(--ink-primary)" strokeWidth="2.1" />
+            <line x1="158" y1="48" x2="194" y2="48" stroke="var(--ink-primary)" strokeWidth="1.7" />
+            <line x1="194" y1="48" x2="194" y2="76" stroke="var(--ink-primary)" strokeWidth="1.7" />
+            <circle cx="106" cy="76" r="2.5" fill="var(--ink-primary)" />
+            <circle cx="194" cy="76" r="2.5" fill="var(--ink-primary)" />
+            {/* N-MOSFET symbol */}
+            <line x1="106" y1="76" x2="122" y2="76" stroke="var(--ink-primary)" strokeWidth="2" />
+            <line x1="178" y1="76" x2="194" y2="76" stroke="var(--ink-primary)" strokeWidth="2" />
+            <line x1="122" y1="76" x2="122" y2="100" stroke="var(--ink-primary)" strokeWidth="2" />
+            <line x1="178" y1="76" x2="178" y2="100" stroke="var(--ink-primary)" strokeWidth="2" />
+            <path d="M 122 84 L 150 84 L 150 99" fill="none" stroke="var(--ink-primary)" strokeWidth="1.6" />
+            <polygon points="146,93 154,93 150,100" fill="var(--ink-primary)" />
+            <line x1="118" y1="100" x2="135" y2="100" stroke={chgOn ? 'var(--trace-on)' : 'var(--trace-err)'} strokeWidth="2.6" />
+            <line x1="142" y1="100" x2="158" y2="100" stroke={chgOn ? 'var(--trace-on)' : 'var(--trace-err)'} strokeWidth="2.6" />
+            <line x1="165" y1="100" x2="182" y2="100" stroke={chgOn ? 'var(--trace-on)' : 'var(--trace-err)'} strokeWidth="2.6" />
+            <line x1="122" y1="108" x2="178" y2="108" stroke="var(--ink-primary)" strokeWidth="2.1" />
+            <line x1="150" y1="108" x2="150" y2="129" stroke={chgOn ? 'var(--trace-on)' : 'var(--trace-err)'} strokeWidth="1.9" />
+            <text x="115" y="94" textAnchor="end" fill="var(--ink-muted)" fontSize="9" fontWeight="700" fontFamily="var(--font-mono)">S</text>
+            <text x="185" y="94" textAnchor="start" fill="var(--ink-muted)" fontSize="9" fontWeight="700" fontFamily="var(--font-mono)">D</text>
+            <text x="157" y="126" textAnchor="start" fill="var(--ink-muted)" fontSize="9" fontWeight="700" fontFamily="var(--font-mono)">G</text>
+            <rect x="98" y="129" width="104" height="20" rx="4" fill={chgOn ? 'var(--trace-on-soft)' : 'var(--trace-err-soft)'} stroke={chgOn ? 'var(--trace-on)' : 'var(--trace-err)'} strokeWidth="1.2" />
+            <text x="150" y="142.5" textAnchor="middle" fill={chgOn ? 'var(--trace-on)' : 'var(--trace-err)'} fontSize="9.5" fontWeight="700" fontFamily="var(--font-mono)">
+              {chgOn ? 'ON · Vg=10V' : 'OFF · Vg=0V'}
             </text>
-            <text x="171" y="96" textAnchor="middle" fill="var(--ink-muted)" fontSize="10">體二極體 →</text>
 
-            {/* DSG FET */}
+            {/* DSG N-MOSFET (D left, S right, body diode <-) */}
             <rect
-              x="246"
-              y="34"
-              width="86"
-              height="76"
-              rx="10"
+              x="258"
+              y="26"
+              width="104"
+              height="92"
+              rx="8"
               fill={dsgOn ? 'var(--trace-on-soft)' : 'var(--trace-err-soft)'}
               stroke={dsgOn ? 'var(--trace-on)' : 'var(--trace-err)'}
-              strokeWidth="2"
+              strokeWidth="1.5"
+              strokeDasharray="4 3"
             />
-            <text x="289" y="57" textAnchor="middle" fill="var(--ink-primary)" fontSize="11.5" fontWeight="700">DSG FET</text>
-            <text x="289" y="76" textAnchor="middle" fill={dsgOn ? 'var(--trace-on)' : 'var(--trace-err)'} fontSize="11" fontWeight="700" fontFamily="var(--font-mono)">
-              {dsgOn ? 'ON (導通)' : 'OFF (阻斷放電)'}
+            <text x="310" y="18" textAnchor="middle" fill="var(--ink-primary)" fontSize="10.5" fontWeight="700" fontFamily="var(--font-mono)">DSG FET</text>
+            {/* Body diode D_DSG <- */}
+            <line x1="266" y1="76" x2="266" y2="48" stroke="var(--ink-primary)" strokeWidth="1.7" />
+            <line x1="266" y1="48" x2="302" y2="48" stroke="var(--ink-primary)" strokeWidth="1.7" />
+            <line x1="302" y1="41" x2="302" y2="55" stroke="var(--ink-primary)" strokeWidth="2.1" />
+            <polygon points="318,41 318,55 302,48" fill="var(--bg-surface)" stroke="var(--ink-primary)" strokeWidth="1.7" />
+            <line x1="318" y1="48" x2="354" y2="48" stroke="var(--ink-primary)" strokeWidth="1.7" />
+            <line x1="354" y1="48" x2="354" y2="76" stroke="var(--ink-primary)" strokeWidth="1.7" />
+            <circle cx="266" cy="76" r="2.5" fill="var(--ink-primary)" />
+            <circle cx="354" cy="76" r="2.5" fill="var(--ink-primary)" />
+            {/* N-MOSFET symbol */}
+            <line x1="266" y1="76" x2="282" y2="76" stroke="var(--ink-primary)" strokeWidth="2" />
+            <line x1="338" y1="76" x2="354" y2="76" stroke="var(--ink-primary)" strokeWidth="2" />
+            <line x1="282" y1="76" x2="282" y2="100" stroke="var(--ink-primary)" strokeWidth="2" />
+            <line x1="338" y1="76" x2="338" y2="100" stroke="var(--ink-primary)" strokeWidth="2" />
+            <path d="M 338 84 L 310 84 L 310 99" fill="none" stroke="var(--ink-primary)" strokeWidth="1.6" />
+            <polygon points="306,93 314,93 310,100" fill="var(--ink-primary)" />
+            <line x1="278" y1="100" x2="295" y2="100" stroke={dsgOn ? 'var(--trace-on)' : 'var(--trace-err)'} strokeWidth="2.6" />
+            <line x1="302" y1="100" x2="318" y2="100" stroke={dsgOn ? 'var(--trace-on)' : 'var(--trace-err)'} strokeWidth="2.6" />
+            <line x1="325" y1="100" x2="342" y2="100" stroke={dsgOn ? 'var(--trace-on)' : 'var(--trace-err)'} strokeWidth="2.6" />
+            <line x1="282" y1="108" x2="338" y2="108" stroke="var(--ink-primary)" strokeWidth="2.1" />
+            <line x1="310" y1="108" x2="310" y2="129" stroke={dsgOn ? 'var(--trace-on)' : 'var(--trace-err)'} strokeWidth="1.9" />
+            <text x="275" y="94" textAnchor="end" fill="var(--ink-muted)" fontSize="9" fontWeight="700" fontFamily="var(--font-mono)">D</text>
+            <text x="345" y="94" textAnchor="start" fill="var(--ink-muted)" fontSize="9" fontWeight="700" fontFamily="var(--font-mono)">S</text>
+            <text x="317" y="126" textAnchor="start" fill="var(--ink-muted)" fontSize="9" fontWeight="700" fontFamily="var(--font-mono)">G</text>
+            <rect x="258" y="129" width="104" height="20" rx="4" fill={dsgOn ? 'var(--trace-on-soft)' : 'var(--trace-err-soft)'} stroke={dsgOn ? 'var(--trace-on)' : 'var(--trace-err)'} strokeWidth="1.2" />
+            <text x="310" y="142.5" textAnchor="middle" fill={dsgOn ? 'var(--trace-on)' : 'var(--trace-err)'} fontSize="9.5" fontWeight="700" fontFamily="var(--font-mono)">
+              {dsgOn ? 'ON · Vg=10V' : 'OFF · Vg=0V'}
             </text>
-            <text x="289" y="96" textAnchor="middle" fill="var(--ink-muted)" fontSize="10">← 體二極體</text>
 
-            <text x="230" y="138" textAnchor="middle" fill="var(--ink-secondary)" fontSize="11">
+            <text x="230" y="170" textAnchor="middle" fill="var(--ink-secondary)" fontSize="10.5">
               {bmsMode === 'normal'
                 ? '雙顆導通：充電與放電皆走低阻溝道 RDS(on)，無體二極體壓降。'
                 : bmsMode === 'ovp'

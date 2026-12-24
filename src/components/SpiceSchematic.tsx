@@ -22,6 +22,7 @@ type TopologyKind =
   | 'opa-diff'
   | 'thevenin'
   | 'mosfet'
+  | 'bms-b2b'
   | 'buck'
   | 'ldo'
   | 'rlc-bandpass'
@@ -35,6 +36,9 @@ function detectTopology(parsed: ParsedNetlist): TopologyKind {
 
   if (has('S1') && has('D1') && has('L1') && has('COUT') && nodes.has('sw')) return 'buck';
   if (has('EERR') && has('GPASS') && has('RF1') && has('RF2')) return 'ldo';
+  if (has('SCHG') && has('SDSG') && has('DCHG') && has('DDSG') && nodes.has('pack') && nodes.has('mid')) {
+    return 'bms-b2b';
+  }
   if (has('M1') && nodes.has('drain') && nodes.has('gate')) return 'mosfet';
   if (has('EOP') && has('R1A') && has('R2A') && has('R1B') && has('R2B')) return 'opa-diff';
   if (has('EOP') && has('RFB') && !has('R1')) return 'opa-buf';
@@ -538,6 +542,201 @@ export const SpiceSchematic: React.FC<SpiceSchematicProps> = ({
             <NodeProbe x={388} y={56} node="out" labelOffset={{ dx: 0, dy: -22 }} sim={sim} selectedChannels={selectedChannels} onToggleChannel={onToggleChannel} />
           </svg>
         );
+
+      case 'bms-b2b': {
+        const vBusStr = v('Vbus', 'V', '48V');
+        const rSysStr = v('Rsys', 'Ω', '1.6Ω');
+        const vChgVal = parsed.elements.find((e) => e.name.toUpperCase() === 'VCHG')?.dc ?? 0;
+        const vDsgVal = parsed.elements.find((e) => e.name.toUpperCase() === 'VDSG')?.dc ?? 0;
+        const chgOn = vChgVal >= 5;
+        const dsgOn = vDsgVal >= 5;
+        const ronVal = parsed.models['SW_BMS']?.params?.ron;
+        const ronStr = ronVal !== undefined ? formatEng(ronVal, 'Ω') : '2.5mΩ';
+        const iSenseColor = getChannelColor('I(VSENSE)', selectedChannels);
+        const chgColor = chgOn ? 'var(--trace-on)' : 'var(--trace-err)';
+        const chgFill = chgOn ? 'var(--trace-on-soft)' : 'var(--trace-err-soft)';
+        const dsgColor = dsgOn ? 'var(--trace-on)' : 'var(--trace-err)';
+        const dsgFill = dsgOn ? 'var(--trace-on-soft)' : 'var(--trace-err-soft)';
+        const senseStroke = iSenseColor || 'var(--ink-primary)';
+
+        return (
+          <svg viewBox="0 0 640 216" className="w-full h-auto block" role="img" aria-label="BMS 背對背共汲極 N-MOSFET 雙向保護原理圖">
+            {/* Vbus source & GND */}
+            <VSource x={72} y={82} h={84} label="Vbus" value={`±${vBusStr}`} />
+            <GroundSymbol x={72} y={166} />
+            <line x1={72} y1={82} x2={114} y2={82} stroke="var(--ink-primary)" strokeWidth="2" />
+
+            {/* Rsys */}
+            <HResistor x={114} y={82} w={56} label="Rsys" value={rSysStr} />
+            <line x1={170} y1={82} x2={194} y2={82} stroke="var(--ink-primary)" strokeWidth="2" />
+
+            {/* Inline Vsense ammeter (clickable I(VSENSE) probe) */}
+            <g
+              onClick={() => onToggleChannel?.('I(VSENSE)')}
+              style={{ cursor: onToggleChannel ? 'pointer' : 'default' }}
+              role={onToggleChannel ? 'button' : undefined}
+              aria-label="切換 I(VSENSE) 電流探棒"
+            >
+              <circle
+                cx={206}
+                cy={82}
+                r={12}
+                fill={iSenseColor ? 'var(--bg-surface)' : 'var(--bg-surface)'}
+                stroke={senseStroke}
+                strokeWidth="2"
+              />
+              <text
+                x={206}
+                y={85}
+                textAnchor="middle"
+                fontSize="10"
+                fontWeight="700"
+                fontFamily="var(--font-mono)"
+                fill={senseStroke}
+              >
+                A
+              </text>
+              <text
+                x={206}
+                y={64}
+                textAnchor="middle"
+                fontSize="9.5"
+                fontWeight="700"
+                fontFamily="var(--font-mono)"
+                fill={senseStroke}
+              >
+                Vsense
+              </text>
+              <rect
+                x={175}
+                y={102}
+                width={62}
+                height={17}
+                rx={4}
+                fill={iSenseColor || 'var(--bg-subtle)'}
+                stroke={iSenseColor || 'var(--border-strong)'}
+                strokeWidth="1"
+              />
+              <text
+                x={206}
+                y={114}
+                textAnchor="middle"
+                fontSize="9.5"
+                fontWeight="700"
+                fontFamily="var(--font-mono)"
+                fill={iSenseColor ? '#ffffff' : 'var(--ink-primary)'}
+              >
+                I(VSENSE)
+              </text>
+            </g>
+            <line x1={218} y1={82} x2={296} y2={82} stroke="var(--ink-primary)" strokeWidth="2" />
+
+            {/* Stub lines for top node probes */}
+            <line x1={94} y1={82} x2={94} y2={48} stroke="var(--border-strong)" strokeWidth="1" strokeDasharray="2 2" />
+            <line x1={258} y1={82} x2={258} y2={26} stroke="var(--border-strong)" strokeWidth="1" strokeDasharray="2 2" />
+            <line x1={412} y1={82} x2={412} y2={26} stroke="var(--border-strong)" strokeWidth="1" strokeDasharray="2 2" />
+
+            {/* CHG N-MOSFET (pack = S, mid = D, body diode Dchg points RIGHT ->) */}
+            <rect x={288} y={34} width={96} height={92} rx={8} fill={chgFill} stroke={chgColor} strokeWidth="1.4" strokeDasharray="4 3" />
+            {/* Body diode Dchg */}
+            <line x1={296} y1={82} x2={296} y2={54} stroke="var(--ink-primary)" strokeWidth="1.8" />
+            <line x1={296} y1={54} x2={328} y2={54} stroke="var(--ink-primary)" strokeWidth="1.8" />
+            <polygon points="328,47 328,61 344,54" fill="var(--bg-surface)" stroke="var(--ink-primary)" strokeWidth="1.8" />
+            <line x1={344} y1={47} x2={344} y2={61} stroke="var(--ink-primary)" strokeWidth="2.2" />
+            <line x1={344} y1={54} x2={376} y2={54} stroke="var(--ink-primary)" strokeWidth="1.8" />
+            <line x1={376} y1={54} x2={376} y2={82} stroke="var(--ink-primary)" strokeWidth="1.8" />
+            <circle cx={296} cy={82} r={2.5} fill="var(--ink-primary)" />
+            <circle cx={376} cy={82} r={2.5} fill="var(--ink-primary)" />
+            <text x={336} y={44} textAnchor="middle" fontSize="9.5" fontWeight="700" fontFamily="var(--font-mono)" fill="var(--ink-secondary)">Dchg</text>
+            {/* CHG N-MOSFET channel (horizontal: S left, D right) */}
+            <line x1={296} y1={82} x2={310} y2={82} stroke="var(--ink-primary)" strokeWidth="2" />
+            <line x1={362} y1={82} x2={376} y2={82} stroke="var(--ink-primary)" strokeWidth="2" />
+            <line x1={310} y1={82} x2={310} y2={106} stroke="var(--ink-primary)" strokeWidth="2" />
+            <line x1={362} y1={82} x2={362} y2={106} stroke="var(--ink-primary)" strokeWidth="2" />
+            {/* Bulk arrow from S to channel */}
+            <path d="M 310 90 L 336 90 L 336 105" fill="none" stroke="var(--ink-primary)" strokeWidth="1.6" />
+            <polygon points="332,99 340,99 336,106" fill="var(--ink-primary)" />
+            {/* 3-segment enhancement channel */}
+            <line x1={306} y1={106} x2={322} y2={106} stroke={chgColor} strokeWidth="2.6" />
+            <line x1={328} y1={106} x2={344} y2={106} stroke={chgColor} strokeWidth="2.6" />
+            <line x1={350} y1={106} x2={366} y2={106} stroke={chgColor} strokeWidth="2.6" />
+            {/* Insulated gate plate */}
+            <line x1={310} y1={114} x2={362} y2={114} stroke="var(--ink-primary)" strokeWidth="2.2" />
+            <line x1={336} y1={114} x2={336} y2={140} stroke={chgColor} strokeWidth="1.9" />
+            <text x={302} y={99} textAnchor="end" fontSize="9" fontWeight="700" fontFamily="var(--font-mono)" fill="var(--ink-muted)">S</text>
+            <text x={370} y={99} textAnchor="start" fontSize="9" fontWeight="700" fontFamily="var(--font-mono)" fill="var(--ink-muted)">D</text>
+            <text x={343} y={135} textAnchor="start" fontSize="9" fontWeight="700" fontFamily="var(--font-mono)" fill="var(--ink-muted)">G</text>
+            {/* CHG gate driver badge */}
+            <rect x={288} y={140} width={96} height={22} rx={5} fill={chgFill} stroke={chgColor} strokeWidth="1.3" />
+            <text x={336} y={154.5} textAnchor="middle" fontSize="9.5" fontWeight="700" fontFamily="var(--font-mono)" fill={chgColor}>
+              {chgOn ? `CHG: ON (${vChgVal}V)` : `CHG: OFF (${vChgVal}V)`}
+            </text>
+            <text x={336} y={177} textAnchor="middle" fontSize="9.5" fontFamily="var(--font-mono)" fill="var(--ink-secondary)">
+              RON = {ronStr}
+            </text>
+
+            {/* Common-drain mid bus */}
+            <line x1={376} y1={82} x2={448} y2={82} stroke="var(--ink-primary)" strokeWidth="2" />
+
+            {/* DSG N-MOSFET (mid = D, GND = S, body diode Ddsg points LEFT <-) */}
+            <rect x={440} y={34} width={96} height={92} rx={8} fill={dsgFill} stroke={dsgColor} strokeWidth="1.4" strokeDasharray="4 3" />
+            {/* Body diode Ddsg */}
+            <line x1={448} y1={82} x2={448} y2={54} stroke="var(--ink-primary)" strokeWidth="1.8" />
+            <line x1={448} y1={54} x2={480} y2={54} stroke="var(--ink-primary)" strokeWidth="1.8" />
+            <line x1={480} y1={47} x2={480} y2={61} stroke="var(--ink-primary)" strokeWidth="2.2" />
+            <polygon points="496,47 496,61 480,54" fill="var(--bg-surface)" stroke="var(--ink-primary)" strokeWidth="1.8" />
+            <line x1={496} y1={54} x2={528} y2={54} stroke="var(--ink-primary)" strokeWidth="1.8" />
+            <line x1={528} y1={54} x2={528} y2={82} stroke="var(--ink-primary)" strokeWidth="1.8" />
+            <circle cx={448} cy={82} r={2.5} fill="var(--ink-primary)" />
+            <circle cx={528} cy={82} r={2.5} fill="var(--ink-primary)" />
+            <text x={488} y={44} textAnchor="middle" fontSize="9.5" fontWeight="700" fontFamily="var(--font-mono)" fill="var(--ink-secondary)">Ddsg</text>
+            {/* DSG N-MOSFET channel (horizontal: D left, S right) */}
+            <line x1={448} y1={82} x2={462} y2={82} stroke="var(--ink-primary)" strokeWidth="2" />
+            <line x1={514} y1={82} x2={528} y2={82} stroke="var(--ink-primary)" strokeWidth="2" />
+            <line x1={462} y1={82} x2={462} y2={106} stroke="var(--ink-primary)" strokeWidth="2" />
+            <line x1={514} y1={82} x2={514} y2={106} stroke="var(--ink-primary)" strokeWidth="2" />
+            {/* Bulk arrow from S to channel */}
+            <path d="M 514 90 L 488 90 L 488 105" fill="none" stroke="var(--ink-primary)" strokeWidth="1.6" />
+            <polygon points="484,99 492,99 488,106" fill="var(--ink-primary)" />
+            {/* 3-segment enhancement channel */}
+            <line x1={458} y1={106} x2={474} y2={106} stroke={dsgColor} strokeWidth="2.6" />
+            <line x1={480} y1={106} x2={496} y2={106} stroke={dsgColor} strokeWidth="2.6" />
+            <line x1={502} y1={106} x2={518} y2={106} stroke={dsgColor} strokeWidth="2.6" />
+            {/* Insulated gate plate */}
+            <line x1={462} y1={114} x2={514} y2={114} stroke="var(--ink-primary)" strokeWidth="2.2" />
+            <line x1={488} y1={114} x2={488} y2={140} stroke={dsgColor} strokeWidth="1.9" />
+            <text x={454} y={99} textAnchor="end" fontSize="9" fontWeight="700" fontFamily="var(--font-mono)" fill="var(--ink-muted)">D</text>
+            <text x={522} y={99} textAnchor="start" fontSize="9" fontWeight="700" fontFamily="var(--font-mono)" fill="var(--ink-muted)">S</text>
+            <text x={495} y={135} textAnchor="start" fontSize="9" fontWeight="700" fontFamily="var(--font-mono)" fill="var(--ink-muted)">G</text>
+            {/* DSG gate driver badge */}
+            <rect x={440} y={140} width={96} height={22} rx={5} fill={dsgFill} stroke={dsgColor} strokeWidth="1.3" />
+            <text x={488} y={154.5} textAnchor="middle" fontSize="9.5" fontWeight="700" fontFamily="var(--font-mono)" fill={dsgColor}>
+              {dsgOn ? `DSG: ON (${vDsgVal}V)` : `DSG: OFF (${vDsgVal}V)`}
+            </text>
+            <text x={488} y={177} textAnchor="middle" fontSize="9.5" fontFamily="var(--font-mono)" fill="var(--ink-secondary)">
+              RON = {ronStr}
+            </text>
+
+            {/* Right terminal B- (GND) */}
+            <line x1={528} y1={82} x2={588} y2={82} stroke="var(--ink-primary)" strokeWidth="2" />
+            <line x1={588} y1={82} x2={588} y2={166} stroke="var(--ink-primary)" strokeWidth="2" />
+            <GroundSymbol x={588} y={166} />
+            <text x={588} y={68} textAnchor="middle" fontSize="10.5" fontWeight="700" fontFamily="var(--font-mono)" fill="var(--ink-primary)">
+              B− (GND)
+            </text>
+
+            {/* Clickable voltage node probes */}
+            <NodeProbe x={94} y={82} node="src" labelOffset={{ dx: 0, dy: -42 }} sim={sim} selectedChannels={selectedChannels} onToggleChannel={onToggleChannel} />
+            <NodeProbe x={258} y={82} node="pack" labelOffset={{ dx: 0, dy: -64 }} sim={sim} selectedChannels={selectedChannels} onToggleChannel={onToggleChannel} />
+            <NodeProbe x={412} y={82} node="mid" labelOffset={{ dx: 0, dy: -64 }} sim={sim} selectedChannels={selectedChannels} onToggleChannel={onToggleChannel} />
+
+            {/* Footer caption */}
+            <text x={320} y={204} textAnchor="middle" fontSize="10.5" fill="var(--ink-secondary)">
+              背對背共汲極 N-MOSFET（PACK− ↔ mid ↔ B−）· 體二極體反向串聯實現雙向保護
+            </text>
+          </svg>
+        );
+      }
 
       case 'mosfet':
         return (
